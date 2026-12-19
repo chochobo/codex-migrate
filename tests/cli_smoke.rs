@@ -555,3 +555,113 @@ fn create_empty_state_db(home: &Path) {
     )
     .unwrap();
 }
+
+#[test]
+fn portable_transfer_restores_project_then_registers_session_without_touching_existing_work() {
+    let fixture = TempDir::new().unwrap();
+    let codex = fixture.path().join("source");
+    let target = fixture.path().join("target");
+    let project = fixture.path().join("프로젝트");
+    let path = project.join("작업");
+    let destination = fixture.path().join("restore");
+    fs::create_dir_all(&path).unwrap();
+    fs::create_dir_all(&destination).unwrap();
+    fs::write(path.join("결과.bin"), [0, 1, 255]).unwrap();
+    fs::create_dir(project.join("empty")).unwrap();
+    fs::write(project.join(".env"), b"synthetic").unwrap();
+    fs::create_dir_all(&codex).unwrap();
+    fs::write(codex.join("auth.json"), b"synthetic").unwrap();
+    let source_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let target_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    let old_file = create_rollout(&codex, source_id, path.to_str().unwrap(), "original", false);
+    let original = fs::read(&old_file).unwrap();
+    create_codex_home(&target, target_id);
+    let pack = Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("pack")
+        .arg(&codex)
+        .arg("--project")
+        .arg(&project)
+        .arg("--output-parent")
+        .arg(fixture.path())
+        .assert()
+        .success();
+    let packed: serde_json::Value = serde_json::from_slice(&pack.get_output().stdout).unwrap();
+    let bundle = std::path::PathBuf::from(packed["folder"].as_str().unwrap());
+    assert_eq!(packed["sessions"], 1);
+    assert_eq!(packed["omitted"], 1);
+    assert!(!bundle.join("Projects/프로젝트/.env").exists());
+    assert!(!bundle.join("Sessions/auth.json").exists());
+    let moved = Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("restore")
+        .arg(&bundle)
+        .arg("--output-parent")
+        .arg(&destination)
+        .arg("--codex-home")
+        .arg(&target)
+        .assert()
+        .success();
+    let moved: serde_json::Value = serde_json::from_slice(&moved.get_output().stdout).unwrap();
+    let folder = std::path::PathBuf::from(moved["folders"]["folder"].as_str().unwrap());
+    let cwd = folder.join("Projects/프로젝트/작업");
+    let kept_original = folder
+        .join("Sessions")
+        .join(old_file.strip_prefix(&codex).unwrap());
+    assert_eq!(moved["session_import"]["imported"], 1);
+    assert_eq!(fs::read(cwd.join("결과.bin")).unwrap(), [0, 1, 255]);
+    assert!(folder.join("Projects/프로젝트/empty").is_dir());
+    assert_eq!(fs::read(&kept_original).unwrap(), original);
+    let db = Connection::open(target.join("state_5.sqlite")).unwrap();
+    let mapped: String = db
+        .query_row("SELECT cwd FROM threads WHERE id=?1", [source_id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        Path::new(&mapped).canonicalize().unwrap(),
+        cwd.canonicalize().unwrap()
+    );
+    let count: usize = db
+        .query_row("SELECT count(*) FROM threads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("restore")
+        .arg(&bundle)
+        .arg("--output-parent")
+        .arg(&destination)
+        .arg("--codex-home")
+        .arg(&target)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no sessions were changed"));
+    let count: usize = db
+        .query_row("SELECT count(*) FROM threads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    drop(db);
+    Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("rollback")
+        .arg(moved["session_import"]["transaction_id"].as_str().unwrap())
+        .arg("--codex-home")
+        .arg(&target)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Manual rollback is disabled"));
+    let before = fs::read_dir(&destination).unwrap().count();
+    fs::write(bundle.join("Projects/프로젝트/작업/결과.bin"), [3]).unwrap();
+    Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("restore")
+        .arg(&bundle)
+        .arg("--output-parent")
+        .arg(&destination)
+        .arg("--files-only")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Checksum mismatch"));
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), before);
+}

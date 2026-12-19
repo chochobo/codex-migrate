@@ -28,8 +28,9 @@ pub fn discover(explicit_home: Option<&Path>) -> Result<Environment> {
             .join(".codex")
     };
 
-    let sqlite_home = env::var_os("CODEX_SQLITE_HOME")
-        .map(PathBuf::from)
+    let sqlite_home = explicit_home
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os("CODEX_SQLITE_HOME").map(PathBuf::from))
         .unwrap_or_else(|| codex_home.clone());
     let state_db = find_state_db(&sqlite_home)?;
     let schema_version = state_db
@@ -72,7 +73,13 @@ pub fn ensure_codex_stopped(codex_home: &Path) -> Result<()> {
     let default_home = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".codex")));
-    if default_home.as_deref() != Some(codex_home) {
+    if !default_home.as_deref().is_some_and(|home| {
+        home == codex_home
+            || home
+                .canonicalize()
+                .ok()
+                .is_some_and(|p| codex_home.canonicalize().is_ok_and(|chosen| chosen == p))
+    }) {
         return Ok(());
     }
     let running = if cfg!(target_os = "windows") {

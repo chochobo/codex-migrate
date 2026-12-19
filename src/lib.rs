@@ -7,6 +7,7 @@ pub mod merge;
 pub mod model;
 pub mod operations;
 pub mod path_mapper;
+pub mod portable;
 pub mod rollout;
 pub mod scanner;
 pub mod session_index;

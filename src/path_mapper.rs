@@ -33,7 +33,7 @@ pub fn map_path(
     thread_id: &str,
 ) -> PathBuf {
     let normalized = normalize(original);
-    let case_insensitive = matches!(platform, PlatformKind::Windows);
+    let case_insensitive = is_windows_drive(&normalized) || normalized.starts_with("//");
     let mut candidates = mappings
         .iter()
         .filter(|mapping| prefix_matches(&normalized, &mapping.source, case_insensitive))
@@ -89,7 +89,7 @@ pub fn map_explicit(
     platform: &PlatformKind,
 ) -> Option<PathBuf> {
     let normalized = normalize(original);
-    let case_insensitive = matches!(platform, PlatformKind::Windows);
+    let case_insensitive = is_windows_drive(&normalized) || normalized.starts_with("//");
     mappings
         .iter()
         .filter(|(source, _)| prefix_matches(&normalized, source, case_insensitive))
@@ -218,5 +218,28 @@ mod tests {
         let second = history_only_path(Path::new("/history"), "/Users/a/Project A");
         assert_eq!(first, second);
         assert!(first.to_string_lossy().contains("Project_A"));
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn windows_cwd_matches_on_mac_but_prefixes_are_component_bound() {
+        let maps = BTreeMap::from([("C:/Users/A/Work".to_string(), "/Users/b/Work".to_string())]);
+        assert_eq!(
+            map_explicit(r"c:\users\a\work\Demo", &maps, &PlatformKind::Macos),
+            Some(PathBuf::from("/Users/b/Work/Demo"))
+        );
+        assert_eq!(
+            map_explicit(r"c:\users\a\work2\Demo", &maps, &PlatformKind::Macos),
+            None
+        );
+        let posix = BTreeMap::from([("/Users/a/Work".to_string(), "/other/Work".to_string())]);
+        assert_eq!(
+            map_explicit("/Users/a/work/Demo", &posix, &PlatformKind::Windows),
+            None
+        );
     }
 }

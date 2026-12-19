@@ -13,7 +13,12 @@ pub struct ImportTransaction {
 }
 
 impl ImportTransaction {
-    pub fn begin(codex_home: &Path, sqlite_home: &Path, source_codex_home: &Path) -> Result<Self> {
+    pub fn begin(
+        codex_home: &Path,
+        sqlite_home: &Path,
+        source_codex_home: &Path,
+        reject_manual_rollback: bool,
+    ) -> Result<Self> {
         let id = format!(
             "{}-{}",
             Utc::now().format("%Y%m%dT%H%M%SZ"),
@@ -31,6 +36,7 @@ impl ImportTransaction {
             created_files: Vec::new(),
             replaced_files: Vec::new(),
             completed: false,
+            reject_manual_rollback,
         };
         let mut transaction = Self { root, record };
         transaction.persist()?;
@@ -126,6 +132,9 @@ pub fn rollback_by_id(codex_home: &Path, id: &str) -> Result<()> {
     let bytes =
         fs::read(&path).with_context(|| format!("read transaction record {}", path.display()))?;
     let record: TransactionRecord = serde_json::from_slice(&bytes)?;
+    if record.reject_manual_rollback {
+        anyhow::bail!("Manual rollback is disabled for project transfers: it could overwrite later Codex work");
+    }
     rollback_record(&record)
 }
 

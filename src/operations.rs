@@ -14,7 +14,7 @@ use crate::session_index;
 use crate::sqlite_adapter;
 use crate::transaction::{self, ImportTransaction};
 use crate::validator;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -317,6 +317,10 @@ pub fn import_directory(
     let catalog = build_catalog(&source_root, &source_threads);
     validate_options(&catalog, options)?;
     let initial_environment = discovery::discover(codex_home)?;
+    ensure!(
+        initial_environment.sqlite_home == initial_environment.codex_home,
+        "Choose the explicit Codex folder; importing into a separate SQLite home is unsupported"
+    );
     discovery::ensure_codex_stopped(&initial_environment.codex_home)?;
     let plan = merge::build_plan(&catalog, &source_threads, &initial_environment, options)?;
     if plan.conflicts > 0 {
@@ -330,8 +334,104 @@ pub fn import_directory(
         &source_root,
         &source_threads,
         &plan,
+        false,
         &mut progress,
     )
+}
+
+// Full-project transfers never replace an existing rollout or a row already indexed on the target.
+pub(crate) fn import_portable_sessions(
+    source: &Path,
+    codex_home: Option<&Path>,
+    options: &ImportOptions,
+) -> Result<ImportSummary> {
+    let environment = discovery::discover(codex_home)?;
+    ensure!(
+        environment.sqlite_home == environment.codex_home,
+        "Project transfer requires the Codex folder and state database to be together"
+    );
+    discovery::ensure_codex_stopped(&environment.codex_home)?;
+    let db = environment
+        .state_db
+        .as_deref()
+        .context("Open Codex on the destination once, then quit it before restoring sessions")?;
+    ensure!(
+        fs::symlink_metadata(db)?.file_type().is_file(),
+        "Target state database is not a regular file"
+    );
+    let threads = scanner::scan_codex_home(source, None)?;
+    let catalog = build_catalog(source, &threads);
+    let mut options = options.clone();
+    for path in [
+        session_index::path(&environment.codex_home),
+        desktop_state::state_path(&environment.codex_home),
+    ] {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(
+                meta.file_type().is_file(),
+                "Target Codex metadata is not a regular file"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let existing_index = session_index::load(&environment.codex_home)?;
+    let connection = sqlite_adapter::open_readable(db)?;
+    for thread in &threads {
+        let id = &thread.record.id;
+        ensure!(
+            uuid::Uuid::parse_str(id).is_ok() && options.selected_thread_ids.insert(id.clone()),
+            "Invalid or duplicate source session identifier"
+        );
+        let cwd = map_explicit(&thread.record.cwd, &options.mappings, &environment.platform)
+            .context("Session has no restored project mapping")?;
+        let canonical = cwd
+            .canonicalize()
+            .context("Session working folder was not restored")?;
+        ensure!(
+            canonical.is_dir()
+                && options.mappings.values().any(|root| {
+                    Path::new(root)
+                        .canonicalize()
+                        .is_ok_and(|root| canonical.starts_with(root))
+                }),
+            "Session working folder is outside restored projects"
+        );
+        let existing: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !existing && !existing_index.contains_key(id),
+            "An existing session has ID {id}; no sessions were changed"
+        );
+    }
+    drop(connection);
+    let plan = merge::build_plan(&catalog, &threads, &environment, &options)?;
+    for planned in &plan.threads {
+        let target = Path::new(&planned.target_path);
+        ensure!(
+            planned.action == MergeAction::Import
+                && matches!(fs::symlink_metadata(target), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "Session already exists at the destination; no sessions were changed"
+        );
+        for path in target
+            .ancestors()
+            .skip(1)
+            .take_while(|p| *p != environment.codex_home)
+        {
+            match fs::symlink_metadata(path) {
+                Ok(meta) => ensure!(
+                    meta.file_type().is_dir(),
+                    "Session destination contains a link or non-directory"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    execute_import(&environment, source, &threads, &plan, true, &mut |_| {})
 }
 
 pub fn verify(codex_home: Option<&Path>) -> Result<VerificationReport> {
@@ -391,6 +491,7 @@ fn execute_import(
     source_root: &Path,
     source_threads: &[ScannedThread],
     plan: &ImportPlan,
+    portable: bool,
     progress: &mut impl FnMut(String),
 ) -> Result<ImportSummary> {
     let environment = ensure_state_database(initial_environment)?;
@@ -404,6 +505,7 @@ fn execute_import(
         &environment.codex_home,
         &environment.sqlite_home,
         source_root,
+        portable,
     )?;
     if let Some(state_db) = environment.state_db.as_deref() {
         transaction.backup_sqlite_family(state_db)?;
@@ -479,25 +581,43 @@ fn execute_import(
                     }
                 }
             }
-            if target.exists() {
-                transaction.backup_replaced(&target)?;
-            } else {
-                transaction.note_created(&target)?;
-            }
-            let staged = staging.join(&planned.thread.id);
-            fs::write(&staged, bytes)?;
-            if let Some(parent) = target.parent() {
+            if portable {
+                let parent = target.parent().context("Missing session directory")?;
                 fs::create_dir_all(parent)?;
+                let mut file = tempfile::NamedTempFile::new_in(parent)?;
+                use std::io::Write as _;
+                file.write_all(&bytes)?;
+                file.persist_noclobber(&target)?;
+                transaction.note_created(&target)?;
+            } else {
+                if target.exists() {
+                    transaction.backup_replaced(&target)?;
+                } else {
+                    transaction.note_created(&target)?;
+                }
+                let staged = staging.join(&planned.thread.id);
+                fs::write(&staged, bytes)?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if target.exists() {
+                    fs::remove_file(&target)?;
+                }
+                fs::rename(&staged, &target).or_else(|_| {
+                    fs::copy(&staged, &target)?;
+                    fs::remove_file(&staged)
+                })?;
             }
-            if target.exists() {
-                fs::remove_file(&target)?;
-            }
-            fs::rename(&staged, &target).or_else(|_| {
-                fs::copy(&staged, &target)?;
-                fs::remove_file(&staged)
-            })?;
             fs::create_dir_all(&mapped_cwd)?;
-            register_and_index(&environment, &planned.thread, &target, &mapped_cwd)?;
+            if portable {
+                let db = environment
+                    .state_db
+                    .as_deref()
+                    .context("No destination state database")?;
+                sqlite_adapter::upsert_thread(db, &planned.thread, &target, &mapped_cwd)?;
+            } else {
+                register_and_index(&environment, &planned.thread, &target, &mapped_cwd)?;
+            }
             indexed_ids.push(planned.thread.id.clone());
             imported += 1;
         }
@@ -557,7 +677,9 @@ fn execute_import(
                 anyhow::bail!("SQLite integrity check returned {integrity}");
             }
         }
-        let _ = validator::run_codex_doctor(&refreshed);
+        if !portable {
+            let _ = validator::run_codex_doctor(&refreshed);
+        }
         Ok((imported, refreshed_count, skipped))
     })();
 
@@ -628,6 +750,7 @@ fn ensure_state_database(environment: &Environment) -> Result<Environment> {
     let _ = std::process::Command::new(codex)
         .args(["doctor", "--json"])
         .env("CODEX_HOME", &environment.codex_home)
+        .env("CODEX_SQLITE_HOME", &environment.sqlite_home)
         .output();
     let refreshed = discovery::discover(Some(&environment.codex_home))?;
     if refreshed.state_db.is_none() {

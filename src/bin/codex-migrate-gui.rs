@@ -79,6 +79,7 @@ fn application_icon() -> egui::IconData {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Transfer,
     Import,
     Export,
     Repair,
@@ -170,6 +171,8 @@ enum TaskEvent {
 }
 
 enum TaskResult {
+    TransferExport(Result<codex_migrate::portable::BundleInfo, String>),
+    TransferRestore(Result<codex_migrate::portable::RestoreInfo, String>),
     Scan(Result<SourceCatalog, String>),
     RepairScan(Result<SourceCatalog, String>),
     HtmlScan(Result<SourceCatalog, String>),
@@ -192,6 +195,11 @@ struct MigrationApp {
     target_folder: String,
     export_source: String,
     export_parent: String,
+    transfer_export: bool,
+    transfer_bundle: String,
+    transfer_parent: String,
+    transfer_projects: Vec<PathBuf>,
+    transfer_sessions: bool,
     catalog: Option<SourceCatalog>,
     projects: Vec<UiProject>,
     repair_projects: Vec<UiProject>,
@@ -235,7 +243,16 @@ impl MigrationApp {
         let system_language = settings::system_language();
         let language = settings.language.resolve(system_language);
         Self {
-            page: Page::Import,
+            page: Page::Transfer,
+            transfer_export: cfg!(windows),
+            transfer_bundle: String::new(),
+            transfer_parent: dirs::document_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .to_string_lossy()
+                .into_owned(),
+            transfer_projects: Vec::new(),
+            transfer_sessions: true,
             step: ImportStep::Choose,
             source_folder: String::new(),
             target_folder: default_home.clone(),
@@ -326,6 +343,19 @@ impl MigrationApp {
     fn apply_result(&mut self, result: TaskResult) {
         let lang = self.language();
         match result {
+            TaskResult::TransferExport(result) => match result {
+                Ok(info) => self.transfer_complete(info, None, None, false),
+                Err(error) => self.fail(error),
+            },
+            TaskResult::TransferRestore(result) => match result {
+                Ok(info) => self.transfer_complete(
+                    info.folders,
+                    info.session_import.map(|s| s.imported),
+                    info.session_error,
+                    true,
+                ),
+                Err(error) => self.fail(error),
+            },
             TaskResult::Scan(result) => match result {
                 Ok(catalog) => {
                     self.projects = catalog
@@ -937,6 +967,19 @@ impl MigrationApp {
                 nav_button(
                     ui,
                     &mut self.page,
+                    Page::Transfer,
+                    LineIcon::Folder,
+                    tr(
+                        lang,
+                        "项目迁移",
+                        "Project transfer",
+                        "프로젝트 통째로 옮기기",
+                    ),
+                );
+
+                nav_button(
+                    ui,
+                    &mut self.page,
                     Page::Import,
                     LineIcon::Import,
                     tr(lang, "导入会话", "Import sessions", "세션 가져오기"),
@@ -1084,6 +1127,233 @@ impl MigrationApp {
                         }
                     });
             });
+    }
+
+    fn transfer_complete(
+        &mut self,
+        info: codex_migrate::portable::BundleInfo,
+        imported: Option<usize>,
+        session_error: Option<String>,
+        restored: bool,
+    ) {
+        let lang = self.language();
+        let message = if restored {
+            if session_error.is_some() {
+                tr(
+                    lang,
+                    "文件已恢复，但未导入会话",
+                    "Files restored; sessions not imported",
+                    "파일은 복원했지만 Codex 세션 등록은 실패했습니다.",
+                )
+            } else {
+                tr(
+                    lang,
+                    "项目文件已恢复",
+                    "Project files restored",
+                    "프로젝트 파일 복원 완료",
+                )
+            }
+        } else {
+            tr(
+                lang,
+                "迁移包已创建",
+                "Transfer bundle created",
+                "이관 폴더 생성 완료",
+            )
+        };
+        let detail = format!(
+            "{}\n{}: {} · {}: {} · {}: {}{}{}",
+            info.folder.display(),
+            tr(lang, "项目", "Projects", "프로젝트"),
+            info.projects,
+            tr(lang, "原始会话", "Original sessions", "원본 세션"),
+            info.sessions,
+            tr(lang, "已排除", "Omissions", "제외한 항목"),
+            info.omitted,
+            imported
+                .map(|count| format!(
+                    " · {}: {count}",
+                    tr(lang, "导入", "Registered", "Codex 등록")
+                ))
+                .unwrap_or_default(),
+            session_error
+                .map(|error| format!("\n{error}"))
+                .unwrap_or_default(),
+        );
+        self.status = message.to_owned();
+        self.logs.push(detail.clone());
+        self.completion_notice = Some(CompletionNotice {
+            title: message.to_owned(),
+            message: String::new(),
+            detail,
+        });
+    }
+
+    fn transfer_page(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language();
+        page_title(
+            ui,
+            tr(
+                lang,
+                "迁移项目与会话",
+                "Move projects and sessions",
+                "프로젝트 통째로 옮기기",
+            ),
+            tr(
+                lang,
+                "先恢复项目文件，再导入原始会话。",
+                "Restore project files before registering original sessions.",
+                "프로젝트 폴더와 결과물을 먼저 복원하고 원본 대화를 새 경로에 연결합니다.",
+            ),
+        );
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut self.transfer_export,
+                    true,
+                    tr(lang, "打包", "Create bundle", "이관 폴더 만들기"),
+                );
+                ui.selectable_value(
+                    &mut self.transfer_export,
+                    false,
+                    tr(lang, "恢复", "Restore bundle", "이관 폴더 복원"),
+                );
+            });
+            ui.add_space(12.0);
+            if self.transfer_export {
+                folder_row(
+                    ui,
+                    tr(lang, "来源 Codex", "Source Codex folder", "원본 Codex 폴더"),
+                    &mut self.export_source,
+                    tr(lang, "选择", "Browse", "찾아보기"),
+                );
+                if ui
+                    .button(tr(
+                        lang,
+                        "添加项目文件夹",
+                        "Add project folders",
+                        "프로젝트 폴더 추가",
+                    ))
+                    .clicked()
+                {
+                    if let Some(paths) = rfd::FileDialog::new().pick_folders() {
+                        for path in paths {
+                            if !self.transfer_projects.contains(&path) {
+                                self.transfer_projects.push(path);
+                            }
+                        }
+                    }
+                }
+                let mut remove = None;
+                for (index, path) in self.transfer_projects.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("×").clicked() {
+                            remove = Some(index);
+                        }
+                        ui.label(path.display().to_string());
+                    });
+                }
+                if let Some(index) = remove {
+                    self.transfer_projects.remove(index);
+                }
+                folder_row(
+                    ui,
+                    tr(lang, "保存到", "Save bundle in", "이관 폴더 저장 위치"),
+                    &mut self.export_parent,
+                    tr(lang, "选择", "Browse", "찾아보기"),
+                );
+                ui.label(tr(lang, "请先关闭 Codex。备份含私密内容，请勿公开。", "Quit Codex first. Bundles may contain private data; keep them private.",
+                    "Codex를 먼저 종료하세요. 프로젝트 안 민감정보까지 모두 걸러내지는 못하므로 이관 폴더를 공개하지 마세요."));
+                if primary_action(
+                    ui,
+                    tr(
+                        lang,
+                        "创建迁移包",
+                        "Create transfer folder",
+                        "이관 폴더 만들기",
+                    ),
+                    !self.busy
+                        && !self.export_source.trim().is_empty()
+                        && !self.export_parent.trim().is_empty()
+                        && !self.transfer_projects.is_empty(),
+                )
+                .clicked()
+                {
+                    let source = PathBuf::from(self.export_source.trim());
+                    let parent = PathBuf::from(self.export_parent.trim());
+                    let projects = self.transfer_projects.clone();
+                    self.start_task(move |sender| {
+                        let result = codex_migrate::portable::export(&source, &projects, &parent)
+                            .map_err(display_error);
+                        let _ = sender.send(TaskEvent::Complete(Box::new(
+                            TaskResult::TransferExport(result),
+                        )));
+                    });
+                }
+            } else {
+                folder_row(
+                    ui,
+                    tr(lang, "迁移包", "Transfer folder", "이관 폴더"),
+                    &mut self.transfer_bundle,
+                    tr(lang, "选择", "Browse", "찾아보기"),
+                );
+                folder_row(
+                    ui,
+                    tr(lang, "恢复位置", "Restore inside", "복원할 상위 폴더"),
+                    &mut self.transfer_parent,
+                    tr(lang, "选择", "Browse", "찾아보기"),
+                );
+                ui.checkbox(
+                    &mut self.transfer_sessions,
+                    tr(
+                        lang,
+                        "同时导入会话",
+                        "Also register sessions in Codex",
+                        "파일 복원 후 Codex에 세션도 등록",
+                    ),
+                );
+                if self.transfer_sessions {
+                    folder_row(
+                        ui,
+                        tr(lang, "本机 Codex", "Local Codex folder", "맥의 Codex 폴더"),
+                        &mut self.target_folder,
+                        tr(lang, "选择", "Browse", "찾아보기"),
+                    );
+                    ui.label(tr(
+                        lang,
+                        "请先关闭 Codex；不覆盖已有会话。",
+                        "Quit Codex first. Existing sessions will not be replaced.",
+                        "Codex를 먼저 종료하세요. 기존 세션은 덮어쓰지 않습니다.",
+                    ));
+                }
+                if primary_action(
+                    ui,
+                    tr(lang, "恢复项目", "Restore projects", "프로젝트 복원"),
+                    !self.busy
+                        && !self.transfer_bundle.trim().is_empty()
+                        && !self.transfer_parent.trim().is_empty(),
+                )
+                .clicked()
+                {
+                    let bundle = PathBuf::from(self.transfer_bundle.trim());
+                    let parent = PathBuf::from(self.transfer_parent.trim());
+                    let home = optional_path(&self.target_folder);
+                    let import = self.transfer_sessions;
+                    self.start_task(move |sender| {
+                        let result = codex_migrate::portable::restore(
+                            &bundle,
+                            &parent,
+                            home.as_deref(),
+                            import,
+                        )
+                        .map_err(display_error);
+                        let _ = sender.send(TaskEvent::Complete(Box::new(
+                            TaskResult::TransferRestore(result),
+                        )));
+                    });
+                }
+            }
+        });
     }
 
     fn import_page(&mut self, ui: &mut egui::Ui) {
@@ -2550,6 +2820,7 @@ impl MigrationApp {
 
     fn current_page(&mut self, ui: &mut egui::Ui) {
         match self.page {
+            Page::Transfer => self.transfer_page(ui),
             Page::Import => self.import_page(ui),
             Page::Export => self.export_page(ui),
             Page::Repair => self.repair_page(ui),

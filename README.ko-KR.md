@@ -22,3 +22,16 @@ Windows와 macOS 사이에서 **로컬 Codex 대화 원본**을 백업하고, �
 macOS 앱 패키징: `sh scripts/package-macos.sh`
 
 원본: [Codex Migrate](https://github.com/ChenglongLi777/codex-migrate) (MIT). 포함된 한글 글꼴은 Noto Sans CJK KR의 수정 서브셋이며 [SIL OFL 1.1](assets/fonts/OFL.txt)을 따릅니다.
+
+### Windows → Mac: 프로젝트 통째로 옮기기
+
+1. Windows에서 Codex를 종료합니다. 첫 화면의 **이관 폴더 만들기**에서 프로젝트 폴더와 결과물이 있는 폴더를 선택합니다. 해당 폴더 또는 하위 폴더에서 작성한 로컬 세션 원본(JSONL)도 포함됩니다.
+2. 생성된 `Codex-Transfer-…` 폴더 전체를 Mac으로 옮깁니다. ZIP으로 공유하려면 운영체제에서 이 폴더 전체를 압축하고, Mac에서 먼저 압축을 풉니다.
+3. Mac에서 Codex를 종료하고 **이관 폴더 복원**을 엽니다. 이관 폴더와 복원할 상위 폴더를 선택합니다. 기본값은 파일 복원 뒤 Mac Codex에 세션을 등록하는 것입니다. 등록이 필요 없으면 체크를 끕니다.
+4. 파일은 기존 폴더와 섞이지 않도록 새 `Codex-Restored-…/Projects` 폴더에 복원됩니다. 수정되지 않은 원본 세션은 `Sessions`에 남습니다. 등록된 세션 사본만 새 프로젝트 경로를 사용합니다.
+
+동일 세션 ID 충돌이나 대상 DB 오류가 나면 기존 세션을 덮어쓰지 않습니다. 체크섬 불일치면 파일 복원을 중단합니다. 파일 복원에 성공하고 세션 등록만 실패했다면 표시된 경로에서 프로젝트와 원본을 사용할 수 있습니다. 등록 뒤 수동 전체 DB 롤백은 후속 작업을 덮어쓸 수 있어 이 모드에서는 제한합니다.
+
+계정·로그인 상태, 클라우드 전용 세션, 외부 첨부 링크, 심볼릭 링크·정션, 일부 비밀 설정 파일, Windows 전용 실행환경은 이관하지 않습니다. 프로젝트 외부 결과물이 필요하면 해당 폴더를 별도로 선택하세요. 제외한 항목은 `codex-project-transfer.json`에 기록됩니다. 이관 폴더 자체에는 여전히 사적인 대화나 프로젝트 정보가 있으므로 공개하지 마세요.
+
+CLI: `codex-migrate pack <이전 Codex 폴더> --project <프로젝트> --output-parent <저장할 폴더>`, `codex-migrate restore <이관 폴더> --output-parent <복원할 상위 폴더>`. 파일만 복원하려면 `--files-only`를 추가합니다.

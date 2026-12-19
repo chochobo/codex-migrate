@@ -17,6 +17,8 @@ pub struct Cli {
 enum Commands {
     Doctor(HomeArgs),
     Export(ExportArgs),
+    Pack(PackArgs),
+    Restore(RestoreArgs),
     Scan(ScanArgs),
     Import(ImportArgs),
     Rebind(RebindArgs),
@@ -36,6 +38,26 @@ struct ExportArgs {
     source: PathBuf,
     #[arg(long)]
     output_parent: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct PackArgs {
+    source: PathBuf,
+    #[arg(long = "project", required = true)]
+    projects: Vec<PathBuf>,
+    #[arg(long)]
+    output_parent: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct RestoreArgs {
+    bundle: PathBuf,
+    #[arg(long)]
+    output_parent: PathBuf,
+    #[arg(long)]
+    codex_home: Option<PathBuf>,
+    #[arg(long)]
+    files_only: bool,
 }
 
 #[derive(Debug, Args)]
@@ -106,6 +128,24 @@ pub fn run(cli: Cli) -> Result<()> {
                 "backed up the complete Codex directory with {} session file(s) to {}; skipped {} symbolic link(s)",
                 summary.thread_count, summary.output, summary.skipped_symlink_count
             );
+        }
+        Commands::Pack(args) => {
+            let info = crate::portable::export(&args.source, &args.projects, &args.output_parent)?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+        }
+        Commands::Restore(args) => {
+            let info = crate::portable::restore(
+                &args.bundle,
+                &args.output_parent,
+                args.codex_home.as_deref(),
+                !args.files_only,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            if let Some(error) = info.session_error {
+                anyhow::bail!(
+                    "Project files are restored, but sessions were not imported: {error}"
+                );
+            }
         }
         Commands::Scan(args) => {
             let catalog = operations::scan_source(&args.source)?;

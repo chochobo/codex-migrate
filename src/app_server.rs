@@ -16,6 +16,7 @@ pub fn register_thread(
     let mut child = Command::new(codex)
         .args(["app-server", "--listen", "stdio://"])
         .env("CODEX_HOME", codex_home)
+        .env("CODEX_SQLITE_HOME", codex_home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

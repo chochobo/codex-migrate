@@ -81,6 +81,8 @@ pub struct TransactionRecord {
     pub created_files: Vec<String>,
     pub replaced_files: Vec<BackupEntry>,
     pub completed: bool,
+    #[serde(default)]
+    pub reject_manual_rollback: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

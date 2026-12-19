@@ -94,6 +94,7 @@ pub fn run_codex_doctor(environment: &Environment) -> Result<Option<serde_json::
     let output = Command::new(codex)
         .args(["doctor", "--json"])
         .env("CODEX_HOME", &environment.codex_home)
+        .env("CODEX_SQLITE_HOME", &environment.sqlite_home)
         .output()
         .with_context(|| format!("run {} doctor", codex.display()))?;
     // doctor returns non-zero when unrelated checks such as network fail.
