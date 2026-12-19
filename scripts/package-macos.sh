@@ -23,6 +23,7 @@ rm -rf "$APP"
 mkdir -p "$MACOS" "$RESOURCES"
 cp "$BINARY" "$MACOS/codex-migrate-gui"
 cp "$ROOT/LICENSE" "$RESOURCES/LICENSE"
+cp "$ROOT/assets/fonts/OFL.txt" "$RESOURCES/OFL-Hangul.txt"
 cp "$ROOT/assets/icons/CodexMigrate.icns" "$RESOURCES/CodexMigrate.icns"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'

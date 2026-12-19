@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub enum LanguagePreference {
     System,
     Chinese,
+    Korean,
     English,
 }
 
@@ -44,21 +45,41 @@ impl AppSettings {
     }
 }
 
-pub fn system_is_chinese() -> bool {
-    let environment_locale = std::env::var("LC_ALL")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var("LC_MESSAGES").ok())
-        .or_else(|| std::env::var("LANG").ok());
+impl LanguagePreference {
+    pub fn resolve(self, system: Self) -> Self {
+        match (self, system) {
+            (Self::System, Self::System) => Self::English,
+            (Self::System, system) => system,
+            (explicit, _) => explicit,
+        }
+    }
+}
+
+pub fn system_language() -> LanguagePreference {
+    let environment_locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|locale| {
+            let value = locale.trim().to_ascii_lowercase();
+            !value.is_empty() && value != "c" && value != "posix" && !value.starts_with("c.")
+        });
     let locale = environment_locale
-        .filter(|value| {
-            let normalized = value.to_ascii_lowercase();
-            normalized != "c" && normalized != "posix" && !normalized.starts_with("c.")
-        })
         .or_else(platform_locale)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    locale.starts_with("zh") || locale.contains("_cn") || locale.contains("-cn")
+        .unwrap_or_default();
+    language_for_locale(&locale)
+}
+
+fn language_for_locale(locale: &str) -> LanguagePreference {
+    let normalized = locale.trim().to_ascii_lowercase();
+    let primary = normalized
+        .split(['-', '_', '.', '@'])
+        .next()
+        .unwrap_or_default();
+    match primary {
+        "ko" => LanguagePreference::Korean,
+        "zh" => LanguagePreference::Chinese,
+        _ => LanguagePreference::English,
+    }
 }
 
 fn platform_locale() -> Option<String> {
@@ -84,4 +105,34 @@ fn platform_locale() -> Option<String> {
 
 fn settings_path() -> Option<PathBuf> {
     dirs::config_dir().map(|path| path.join("codex-migrate").join("settings.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_matching_is_language_aware() {
+        use LanguagePreference::*;
+        for locale in ["ko", "ko-KR", "ko_KR.UTF-8", " KO-kr ", "ko_KR@variant"] {
+            assert_eq!(language_for_locale(locale), Korean);
+        }
+        assert_eq!(language_for_locale("zh-Hans-CN"), Chinese);
+        assert_eq!(language_for_locale("en_CN"), English);
+        assert_eq!(language_for_locale("kok-IN"), English);
+        assert_eq!(language_for_locale("C.UTF-8"), English);
+    }
+
+    #[test]
+    fn explicit_language_overrides_system_and_roundtrips() {
+        use LanguagePreference::*;
+        assert_eq!(System.resolve(Korean), Korean);
+        assert_eq!(English.resolve(Korean), English);
+        assert_eq!(Korean.resolve(Chinese), Korean);
+        assert_eq!(serde_json::to_string(&Korean).unwrap(), "\"korean\"");
+        assert_eq!(
+            serde_json::from_str::<LanguagePreference>("\"english\"").unwrap(),
+            English
+        );
+    }
 }

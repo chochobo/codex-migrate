@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="README.ko-KR.md">한국어</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#safety">Safety</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
@@ -55,7 +56,7 @@ selected sessions into an existing local Codex environment.
 - Detect identical, prefix-compatible, and divergent session UUIDs.
 - Create rollback snapshots before writes and delete old snapshots from the GUI.
 - Export selected conversations as self-contained HTML, including embedded user images and tool screenshots.
-- Use a native GUI in Chinese or English, following the system language by default.
+- Use a native GUI in Chinese, English, or Korean, following the system language by default.
 - Use the same migration engine from the command line.
 
 ## Backup contents

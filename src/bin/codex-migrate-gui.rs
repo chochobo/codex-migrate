@@ -120,7 +120,7 @@ struct ConfirmationSpec<'a> {
     details: &'a [&'a str],
     action: &'a str,
     destructive: bool,
-    chinese: bool,
+    language: LanguagePreference,
 }
 
 #[derive(Clone)]
@@ -219,7 +219,7 @@ struct MigrationApp {
     confirm_delete_transactions: bool,
     confirm_rebind: bool,
     settings: AppSettings,
-    system_chinese: bool,
+    system_language: LanguagePreference,
 }
 
 impl MigrationApp {
@@ -232,9 +232,8 @@ impl MigrationApp {
             .to_string_lossy()
             .into_owned();
         let settings = AppSettings::load();
-        let system_chinese = settings::system_is_chinese();
-        let chinese = matches!(settings.language, LanguagePreference::Chinese)
-            || matches!(settings.language, LanguagePreference::System) && system_chinese;
+        let system_language = settings::system_language();
+        let language = settings.language.resolve(system_language);
         Self {
             page: Page::Import,
             step: ImportStep::Choose,
@@ -262,9 +261,10 @@ impl MigrationApp {
             busy: false,
             receiver: None,
             status: tr(
-                chinese,
+                language,
                 "请选择旧设备 Codex 文件夹开始迁移",
                 "Choose the old Codex folder to begin",
+                "이전을 시작하려면 이전 기기의 Codex 폴더를 선택하세요",
             )
             .to_owned(),
             logs: Vec::new(),
@@ -278,16 +278,12 @@ impl MigrationApp {
             confirm_delete_transactions: false,
             confirm_rebind: false,
             settings,
-            system_chinese,
+            system_language,
         }
     }
 
-    fn chinese(&self) -> bool {
-        match self.settings.language {
-            LanguagePreference::System => self.system_chinese,
-            LanguagePreference::Chinese => true,
-            LanguagePreference::English => false,
-        }
+    fn language(&self) -> LanguagePreference {
+        self.settings.language.resolve(self.system_language)
     }
 
     fn start_task(&mut self, task: impl FnOnce(Sender<TaskEvent>) + Send + 'static) {
@@ -328,7 +324,7 @@ impl MigrationApp {
     }
 
     fn apply_result(&mut self, result: TaskResult) {
-        let zh = self.chinese();
+        let lang = self.language();
         match result {
             TaskResult::Scan(result) => match result {
                 Ok(catalog) => {
@@ -345,11 +341,11 @@ impl MigrationApp {
                     .unwrap_or_default();
                     self.status = format!(
                         "{} {} {}、{} {}",
-                        tr(zh, "已读取", "Loaded"),
+                        tr(lang, "已读取", "Loaded", "불러옴"),
                         self.projects.len(),
-                        tr(zh, "个项目", "projects"),
+                        tr(lang, "个项目", "projects", "개 프로젝트"),
                         catalog.thread_count,
-                        tr(zh, "个会话", "sessions")
+                        tr(lang, "个会话", "sessions", "개 세션")
                     );
                     self.success = Some(self.status.clone());
                     self.catalog = Some(catalog);
@@ -372,9 +368,9 @@ impl MigrationApp {
                     .unwrap_or_default();
                     self.status = format!(
                         "{} {}，{} {}",
-                        tr(zh, "已读取", "Loaded"),
+                        tr(lang, "已读取", "Loaded", "불러옴"),
                         self.repair_projects.len(),
-                        tr(zh, "个项目", "projects"),
+                        tr(lang, "个项目", "projects", "개 프로젝트"),
                         catalog.thread_count
                     );
                 }
@@ -386,9 +382,9 @@ impl MigrationApp {
                     set_projects_selected(&mut self.html_projects, false);
                     self.status = format!(
                         "{} {} {}",
-                        tr(zh, "已读取", "Loaded"),
+                        tr(lang, "已读取", "Loaded", "불러옴"),
                         catalog.thread_count,
-                        tr(zh, "个本机会话", "local sessions")
+                        tr(lang, "个本机会话", "local sessions", "개 로컬 세션")
                     );
                 }
                 Err(error) => self.fail(error),
@@ -413,9 +409,10 @@ impl MigrationApp {
                             "{} {}",
                             conflicts.len(),
                             tr(
-                                zh,
+                                lang,
                                 "个分叉冲突会话已自动取消选择，请重新预览",
-                                "divergent sessions were deselected; preview again"
+                                "divergent sessions were deselected; preview again",
+                                "개 세션에서 기록이 충돌해 선택을 해제했습니다. 다시 미리보기 하세요",
                             )
                         ));
                         self.plan = None;
@@ -423,9 +420,9 @@ impl MigrationApp {
                     } else {
                         self.status = format!(
                             "{}: {} {}",
-                            tr(zh, "预览完成", "Preview ready"),
+                            tr(lang, "预览完成", "Preview ready", "미리보기 준비 완료"),
                             plan.threads.len(),
-                            tr(zh, "个会话", "sessions")
+                            tr(lang, "个会话", "sessions", "개 세션")
                         );
                         self.success = Some(self.status.clone());
                         self.plan = Some(plan);
@@ -438,16 +435,16 @@ impl MigrationApp {
                 Ok(summary) => {
                     self.status = format!(
                         "{}: {} {}, {} {}",
-                        tr(zh, "导入完成", "Import completed"),
+                        tr(lang, "导入完成", "Import completed", "가져오기 완료"),
                         summary.imported,
-                        tr(zh, "个新增", "new"),
+                        tr(lang, "个新增", "new", "개 추가"),
                         summary.refreshed,
-                        tr(zh, "个索引已刷新", "indexes refreshed")
+                        tr(lang, "个索引已刷新", "indexes refreshed", "개 인덱스 갱신")
                     );
                     self.success = Some(format!(
                         "{}. {}: {}",
                         self.status,
-                        tr(zh, "回滚事务", "Rollback transaction"),
+                        tr(lang, "回滚事务", "Rollback transaction", "롤백 작업"),
                         summary.transaction_id
                     ));
                     self.selected_transaction = Some(summary.transaction_id.clone());
@@ -460,7 +457,12 @@ impl MigrationApp {
                 Ok(summary) => {
                     self.status = format!(
                         "{}：{}",
-                        tr(zh, "路径修复完成", "Path repair completed"),
+                        tr(
+                            lang,
+                            "路径修复完成",
+                            "Path repair completed",
+                            "경로 복구 완료"
+                        ),
                         summary.refreshed + summary.imported
                     );
                     self.import_completion = Some(summary);
@@ -471,9 +473,9 @@ impl MigrationApp {
                 Ok(summary) => {
                     self.status = format!(
                         "{} {} {}",
-                        tr(zh, "已导出", "Exported"),
+                        tr(lang, "已导出", "Exported", "내보냄"),
                         summary.exported,
-                        tr(zh, "个 HTML 会话", "HTML sessions")
+                        tr(lang, "个 HTML 会话", "HTML sessions", "개 HTML 세션")
                     );
                     self.success = Some(self.status.clone());
                     let detail = summary
@@ -483,12 +485,18 @@ impl MigrationApp {
                         .map(|path| path.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     self.completion_notice = Some(CompletionNotice {
-                        title: tr(zh, "HTML 导出完成", "HTML export completed").to_owned(),
+                        title: tr(
+                            lang,
+                            "HTML 导出完成",
+                            "HTML export completed",
+                            "HTML 내보내기 완료",
+                        )
+                        .to_owned(),
                         message: format!(
                             "{} {} {}",
-                            tr(zh, "已导出", "Exported"),
+                            tr(lang, "已导出", "Exported", "내보냄"),
                             summary.exported,
-                            tr(zh, "个会话", "sessions")
+                            tr(lang, "个会话", "sessions", "개 세션")
                         ),
                         detail,
                     });
@@ -499,9 +507,9 @@ impl MigrationApp {
                 Ok(summary) => {
                     self.status = format!(
                         "{} {} {}",
-                        tr(zh, "已导出", "Exported"),
+                        tr(lang, "已导出", "Exported", "내보냄"),
                         summary.thread_count,
-                        tr(zh, "个会话", "sessions")
+                        tr(lang, "个会话", "sessions", "개 세션")
                     );
                     self.success = Some(format!("{}：{}", self.status, summary.output));
                     let detail = if summary.skipped_symlink_count == 0 {
@@ -510,22 +518,29 @@ impl MigrationApp {
                         format!(
                             "{}\n{} {} {}",
                             summary.output,
-                            tr(zh, "已跳过", "Skipped"),
+                            tr(lang, "已跳过", "Skipped", "건너뜀:"),
                             summary.skipped_symlink_count,
                             tr(
-                                zh,
+                                lang,
                                 "个符号链接，详情见日志",
                                 "symbolic link(s); see logs for details",
+                                "개 심볼릭 링크. 자세한 내용은 로그를 확인하세요",
                             )
                         )
                     };
                     self.completion_notice = Some(CompletionNotice {
-                        title: tr(zh, "备份导出完成", "Backup export completed").to_owned(),
+                        title: tr(
+                            lang,
+                            "备份导出完成",
+                            "Backup export completed",
+                            "백업 내보내기 완료",
+                        )
+                        .to_owned(),
                         message: format!(
                             "{} {} {}",
-                            tr(zh, "已导出", "Exported"),
+                            tr(lang, "已导出", "Exported", "내보냄"),
                             summary.thread_count,
-                            tr(zh, "个会话", "sessions")
+                            tr(lang, "个会话", "sessions", "개 세션")
                         ),
                         detail,
                     });
@@ -536,17 +551,18 @@ impl MigrationApp {
                 Ok(report) => {
                     self.status = if report.issues.is_empty() {
                         tr(
-                            zh,
+                            lang,
                             "诊断完成，未发现迁移问题",
                             "Diagnostics completed; no migration issues found",
+                            "진단 완료: 이전 문제를 찾지 못했습니다",
                         )
                         .to_owned()
                     } else {
                         format!(
                             "{} {} {}",
-                            tr(zh, "诊断完成，发现", "Diagnostics found"),
+                            tr(lang, "诊断完成，发现", "Diagnostics found", "진단 결과:"),
                             report.issues.len(),
-                            tr(zh, "个问题", "issues")
+                            tr(lang, "个问题", "issues", "개 문제")
                         )
                     };
                     self.diagnostic = Some(report);
@@ -555,7 +571,13 @@ impl MigrationApp {
             },
             TaskResult::Verify(result) => match result {
                 Ok(report) => {
-                    self.status = tr(zh, "完整验证通过", "Full verification passed").to_owned();
+                    self.status = tr(
+                        lang,
+                        "完整验证通过",
+                        "Full verification passed",
+                        "전체 검증 통과",
+                    )
+                    .to_owned();
                     self.success = Some(self.status.clone());
                     self.diagnostic = Some(report.migration_check);
                 }
@@ -583,7 +605,7 @@ impl MigrationApp {
                 Ok(id) => {
                     self.status = format!(
                         "{} {}",
-                        tr(zh, "已回滚事务", "Rolled back transaction"),
+                        tr(lang, "已回滚事务", "Rolled back transaction", "롤백 완료:"),
                         short_id(&id)
                     );
                     self.success = Some(self.status.clone());
@@ -596,12 +618,18 @@ impl MigrationApp {
                 Ok(deleted) => {
                     self.status = format!(
                         "{} {} {}",
-                        tr(zh, "已删除", "Deleted"),
+                        tr(lang, "已删除", "Deleted", "삭제함"),
                         deleted,
-                        tr(zh, "个回滚备份", "rollback backups")
+                        tr(lang, "个回滚备份", "rollback backups", "개 롤백 백업")
                     );
                     self.completion_notice = Some(CompletionNotice {
-                        title: tr(zh, "回滚数据已删除", "Rollback data deleted").to_owned(),
+                        title: tr(
+                            lang,
+                            "回滚数据已删除",
+                            "Rollback data deleted",
+                            "롤백 데이터 삭제 완료",
+                        )
+                        .to_owned(),
                         message: self.status.clone(),
                         detail: String::new(),
                     });
@@ -614,20 +642,21 @@ impl MigrationApp {
     }
 
     fn fail(&mut self, error: String) {
-        self.status = tr(self.chinese(), "操作失败", "Operation failed").to_owned();
+        self.status = tr(self.language(), "操作失败", "Operation failed", "작업 실패").to_owned();
         self.logs.push(error.clone());
         self.error = Some(error);
     }
 
     fn scan(&mut self) {
         let source = PathBuf::from(self.source_folder.trim());
-        let zh = self.chinese();
+        let lang = self.language();
         self.start_task(move |sender| {
             let _ = sender.send(TaskEvent::Progress(
                 tr(
-                    zh,
+                    lang,
                     "正在读取来源 Codex 文件夹…",
                     "Reading source Codex folder…",
+                    "이전 기기의 Codex 폴더를 읽는 중…",
                 )
                 .to_owned(),
             ));
@@ -697,10 +726,16 @@ impl MigrationApp {
         let source = PathBuf::from(self.source_folder.trim());
         let target = optional_path(&self.target_folder);
         let options = self.import_options();
-        let zh = self.chinese();
+        let lang = self.language();
         self.start_task(move |sender| {
             let _ = sender.send(TaskEvent::Progress(
-                tr(zh, "正在计算导入计划…", "Calculating import plan…").to_owned(),
+                tr(
+                    lang,
+                    "正在计算导入计划…",
+                    "Calculating import plan…",
+                    "가져오기 계획을 만드는 중…",
+                )
+                .to_owned(),
             ));
             let result = operations::plan_directory_import(&source, target.as_deref(), &options)
                 .map_err(display_error);
@@ -767,9 +802,10 @@ impl MigrationApp {
         let Some(id) = self.selected_transaction.clone() else {
             self.error = Some(
                 tr(
-                    self.chinese(),
+                    self.language(),
                     "请先选择一个回滚事务",
                     "Select a rollback transaction first",
+                    "먼저 롤백할 작업을 선택하세요",
                 )
                 .to_owned(),
             );
@@ -788,9 +824,10 @@ impl MigrationApp {
         if self.selected_transactions.is_empty() {
             self.error = Some(
                 tr(
-                    self.chinese(),
+                    self.language(),
                     "请至少选择一个要删除的回滚事务",
                     "Select at least one rollback transaction to delete",
+                    "삭제할 롤백 백업을 하나 이상 선택하세요",
                 )
                 .to_owned(),
             );
@@ -878,7 +915,7 @@ impl MigrationApp {
     }
 
     fn sidebar(&mut self, context: &egui::Context) {
-        let zh = self.chinese();
+        let lang = self.language();
         egui::SidePanel::left("sidebar")
             .exact_width(210.0)
             .frame(egui::Frame::new().fill(Color32::from_rgb(250, 250, 248)))
@@ -902,42 +939,42 @@ impl MigrationApp {
                     &mut self.page,
                     Page::Import,
                     LineIcon::Import,
-                    tr(zh, "导入会话", "Import sessions"),
+                    tr(lang, "导入会话", "Import sessions", "세션 가져오기"),
                 );
                 nav_button(
                     ui,
                     &mut self.page,
                     Page::Export,
                     LineIcon::Export,
-                    tr(zh, "导出备份", "Backup"),
+                    tr(lang, "导出备份", "Backup", "백업"),
                 );
                 nav_button(
                     ui,
                     &mut self.page,
                     Page::Repair,
                     LineIcon::Repair,
-                    tr(zh, "路径修复", "Repair paths"),
+                    tr(lang, "路径修复", "Repair paths", "경로 복구"),
                 );
                 nav_button(
                     ui,
                     &mut self.page,
                     Page::Html,
                     LineIcon::Html,
-                    tr(zh, "导出 HTML", "Export HTML"),
+                    tr(lang, "导出 HTML", "Export HTML", "HTML 내보내기"),
                 );
                 nav_button(
                     ui,
                     &mut self.page,
                     Page::Recovery,
                     LineIcon::Recovery,
-                    tr(zh, "诊断与回滚", "Diagnostics"),
+                    tr(lang, "诊断与回滚", "Diagnostics", "진단"),
                 );
                 nav_button(
                     ui,
                     &mut self.page,
                     Page::Settings,
                     LineIcon::Settings,
-                    tr(zh, "设置", "Settings"),
+                    tr(lang, "设置", "Settings", "설정"),
                 );
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.add_space(18.0);
@@ -947,7 +984,7 @@ impl MigrationApp {
                             RichText::new(format!(
                                 "v{} · {}",
                                 env!("CARGO_PKG_VERSION"),
-                                tr(zh, "V1 开发版", "V1")
+                                tr(lang, "V1 开发版", "V1", "V1")
                             ))
                             .small()
                             .color(MUTED),
@@ -958,7 +995,7 @@ impl MigrationApp {
     }
 
     fn top_status(&mut self, context: &egui::Context) {
-        let zh = self.chinese();
+        let lang = self.language();
         egui::TopBottomPanel::top("top_status")
             .frame(
                 egui::Frame::new()
@@ -979,9 +1016,9 @@ impl MigrationApp {
                             ui,
                             LineIcon::Logs,
                             if self.show_logs {
-                                tr(zh, "收起日志", "Hide logs")
+                                tr(lang, "收起日志", "Hide logs", "로그 숨기기")
                             } else {
-                                tr(zh, "查看日志", "View logs")
+                                tr(lang, "查看日志", "View logs", "로그 보기")
                             },
                         )
                         .clicked()
@@ -991,7 +1028,7 @@ impl MigrationApp {
                         ui.label(
                             RichText::new(format!(
                                 "{}: {}",
-                                tr(zh, "本机 Codex", "Local Codex"),
+                                tr(lang, "本机 Codex", "Local Codex", "로컬 Codex"),
                                 self.target_folder
                             ))
                             .small()
@@ -1018,7 +1055,7 @@ impl MigrationApp {
         if !self.show_logs {
             return;
         }
-        let zh = self.chinese();
+        let lang = self.language();
         egui::TopBottomPanel::bottom("logs")
             .resizable(true)
             .default_height(150.0)
@@ -1027,13 +1064,14 @@ impl MigrationApp {
                     line_icon(ui, LineIcon::Logs, 16.0, MUTED);
                     optical_label(
                         ui,
-                        RichText::new(tr(zh, "详细日志", "Detailed logs"))
+                        RichText::new(tr(lang, "详细日志", "Detailed logs", "상세 로그"))
                             .size(14.0)
                             .strong()
                             .color(TEXT),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if secondary_button(ui, None, tr(zh, "清空", "Clear")).clicked() {
+                        if secondary_button(ui, None, tr(lang, "清空", "Clear", "지우기")).clicked()
+                        {
                             self.logs.clear();
                         }
                     });
@@ -1049,17 +1087,23 @@ impl MigrationApp {
     }
 
     fn import_page(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
+        let lang = self.language();
         page_title(
             ui,
-            tr(zh, "选择要导入的项目与会话", "Choose projects and sessions"),
             tr(
-                zh,
+                lang,
+                "选择要导入的项目与会话",
+                "Choose projects and sessions",
+                "프로젝트와 세션 선택",
+            ),
+            tr(
+                lang,
                 "读取旧设备 Codex 文件夹，映射项目目录，并按需选择历史会话。",
                 "Read an old Codex folder, map project directories, and select sessions.",
+                "이전 Codex 폴더를 열고, 프로젝트 폴더를 연결한 뒤 옮길 세션을 선택하세요.",
             ),
         );
-        stepper(ui, self.step, zh);
+        stepper(ui, self.step, lang);
         ui.add_space(16.0);
         match self.step {
             ImportStep::Choose => self.choose_step(ui),
@@ -1069,30 +1113,41 @@ impl MigrationApp {
     }
 
     fn choose_step(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
+        let lang = self.language();
         card(ui, |ui| {
-            ui.strong(tr(zh, "来源与目标", "Source and target"));
+            ui.strong(tr(lang, "来源与目标", "Source and target", "원본 및 대상"));
             ui.add_space(14.0);
             folder_row(
                 ui,
-                tr(zh, "旧设备 Codex 文件夹", "Old Codex folder"),
+                tr(
+                    lang,
+                    "旧设备 Codex 文件夹",
+                    "Old Codex folder",
+                    "이전 기기의 Codex 폴더",
+                ),
                 &mut self.source_folder,
-                tr(zh, "选择来源文件夹", "Choose source"),
+                tr(lang, "选择来源文件夹", "Choose source", "원본 선택"),
             );
             ui.add_space(14.0);
             folder_row(
                 ui,
-                tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
+                tr(
+                    lang,
+                    "本机 Codex 文件夹",
+                    "Local Codex folder",
+                    "현재 기기의 Codex 폴더",
+                ),
                 &mut self.target_folder,
-                tr(zh, "更改目标文件夹", "Change target"),
+                tr(lang, "更改目标文件夹", "Change target", "대상 변경"),
             );
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(tr(
-                        zh,
+                        lang,
                         "支持精简 Codex/ 或完整 .codex/ 文件夹",
                         "Supports compact Codex/ and full .codex/ folders",
+                        "간편 Codex/ 및 전체 .codex/ 폴더를 지원합니다",
                     ))
                     .small()
                     .color(MUTED),
@@ -1100,7 +1155,12 @@ impl MigrationApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if primary_action(
                         ui,
-                        tr(zh, "读取项目与会话", "Load projects and sessions"),
+                        tr(
+                            lang,
+                            "读取项目与会话",
+                            "Load projects and sessions",
+                            "프로젝트와 세션 불러오기",
+                        ),
                         !self.busy && !self.source_folder.is_empty(),
                     )
                     .clicked()
@@ -1113,13 +1173,13 @@ impl MigrationApp {
     }
 
     fn select_step(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
+        let lang = self.language();
         let selected = self.selected_count();
         let pending = self.pending_mapping_count();
         let all_state = self.all_state();
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(tr(zh, "父目录映射", "Parent mapping"))
+                RichText::new(tr(lang, "父目录映射", "Parent mapping", "상위 폴더 연결"))
                     .size(13.0)
                     .strong(),
             );
@@ -1129,7 +1189,7 @@ impl MigrationApp {
             if icon_only_button(
                 ui,
                 LineIcon::Folder,
-                tr(zh, "选择新父目录", "Choose parent"),
+                tr(lang, "选择新父目录", "Choose parent", "상위 폴더 선택"),
             )
             .clicked()
             {
@@ -1137,7 +1197,8 @@ impl MigrationApp {
                     self.parent_target = path.to_string_lossy().into_owned();
                 }
             }
-            if secondary_button(ui, None, tr(zh, "自动匹配", "Auto match")).clicked() {
+            if secondary_button(ui, None, tr(lang, "自动匹配", "Auto match", "자동 연결")).clicked()
+            {
                 self.apply_import_parent_mapping();
             }
         });
@@ -1145,7 +1206,11 @@ impl MigrationApp {
         ui.horizontal(|ui| {
             badge(
                 ui,
-                &format!("{} {}", self.projects.len(), tr(zh, "个项目", "projects")),
+                &format!(
+                    "{} {}",
+                    self.projects.len(),
+                    tr(lang, "个项目", "projects", "개 프로젝트")
+                ),
                 false,
             );
             badge(
@@ -1156,17 +1221,19 @@ impl MigrationApp {
                         .iter()
                         .map(|project| project.sessions.len())
                         .sum::<usize>(),
-                    tr(zh, "个会话", "sessions")
+                    tr(lang, "个会话", "sessions", "개 세션")
                 ),
                 false,
             );
             badge(
                 ui,
-                &format!("{} {}", tr(zh, "已选择", "Selected"), selected),
+                &format!("{} {}", tr(lang, "已选择", "Selected", "선택:"), selected),
                 true,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if selection_control(ui, all_state, tr(zh, "全选", "Select all")).clicked() {
+                if selection_control(ui, all_state, tr(lang, "全选", "Select all", "모두 선택"))
+                    .clicked()
+                {
                     self.set_all(all_state != CheckState::All);
                 }
             });
@@ -1202,7 +1269,12 @@ impl MigrationApp {
                 if selection_control(
                     ui,
                     all_state,
-                    tr(zh, "全选项目与会话", "Select all projects and sessions"),
+                    tr(
+                        lang,
+                        "全选项目与会话",
+                        "Select all projects and sessions",
+                        "모든 프로젝트와 세션 선택",
+                    ),
                 )
                 .clicked()
                 {
@@ -1212,13 +1284,13 @@ impl MigrationApp {
                 ui.label(
                     RichText::new(format!(
                         "{} {} {}、{} {} · {} {}",
-                        tr(zh, "已选", "Selected"),
+                        tr(lang, "已选", "Selected", "선택:"),
                         self.project_count(),
-                        tr(zh, "个项目", "projects"),
+                        tr(lang, "个项目", "projects", "개 프로젝트"),
                         selected,
-                        tr(zh, "个会话", "sessions"),
+                        tr(lang, "个会话", "sessions", "개 세션"),
                         pending,
-                        tr(zh, "个路径待处理", "paths pending")
+                        tr(lang, "个路径待处理", "paths pending", "개 경로 미지정")
                     ))
                     .size(13.0)
                     .color(if pending > 0 { WARNING } else { MUTED }),
@@ -1226,15 +1298,28 @@ impl MigrationApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if primary_action(
                         ui,
-                        &format!("{} ({})", tr(zh, "预览导入", "Preview import"), selected),
+                        &format!(
+                            "{} ({})",
+                            tr(lang, "预览导入", "Preview import", "가져오기 미리보기"),
+                            selected
+                        ),
                         selected > 0 && pending == 0 && !self.busy,
                     )
                     .clicked()
                     {
                         self.preview();
                     }
-                    if secondary_button(ui, None, tr(zh, "重新选择目录", "Choose folders again"))
-                        .clicked()
+                    if secondary_button(
+                        ui,
+                        None,
+                        tr(
+                            lang,
+                            "重新选择目录",
+                            "Choose folders again",
+                            "폴더 다시 선택",
+                        ),
+                    )
+                    .clicked()
                     {
                         self.step = ImportStep::Choose;
                     }
@@ -1245,7 +1330,7 @@ impl MigrationApp {
     }
 
     fn project_card(&mut self, ui: &mut egui::Ui, index: usize) {
-        let zh = self.chinese();
+        let lang = self.language();
         let project = &mut self.projects[index];
         let state = project.state();
         let selected = project.selected_count();
@@ -1277,7 +1362,7 @@ impl MigrationApp {
                                 } else {
                                     LineIcon::ChevronRight
                                 },
-                                tr(zh, "展开或折叠项目", "Expand or collapse project"),
+                                tr(lang, "展开或折叠项目", "Expand or collapse project", "프로젝트 접기 또는 펼치기"),
                             )
                             .clicked()
                             {
@@ -1285,7 +1370,7 @@ impl MigrationApp {
                             }
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(tr(zh, "旧设备项目", "Old project"))
+                                    RichText::new(tr(lang, "旧设备项目", "Old project", "이전 프로젝트"))
                                         .size(12.0)
                                         .color(MUTED),
                                 );
@@ -1299,8 +1384,8 @@ impl MigrationApp {
                                     RichText::new(format!(
                                         "{} {} · {} {}",
                                         total,
-                                        tr(zh, "个会话", "sessions"),
-                                        tr(zh, "已选择", "selected"),
+                                        tr(lang, "个会话", "sessions", "개 세션"),
+                                        tr(lang, "已选择", "selected", "개 선택됨"),
                                         selected
                                     ))
                                     .size(12.0)
@@ -1311,7 +1396,7 @@ impl MigrationApp {
                                 if icon_text_button(
                                     ui,
                                     LineIcon::Folder,
-                                    tr(zh, "选择文件夹", "Choose folder"),
+                                    tr(lang, "选择文件夹", "Choose folder", "폴더 선택"),
                                 )
                                 .clicked()
                                 {
@@ -1328,16 +1413,16 @@ impl MigrationApp {
                             ui.add_space(56.0);
                             line_icon(ui, LineIcon::Folder, 15.0, MUTED);
                             ui.label(
-                                RichText::new(tr(zh, "本机项目", "Local project"))
+                                RichText::new(tr(lang, "本机项目", "Local project", "현재 프로젝트"))
                                     .size(12.0)
                                     .color(MUTED),
                             );
                             ui.label(if project.history_only {
-                                RichText::new(tr(zh, "仅恢复历史", "History only"))
+                                RichText::new(tr(lang, "仅恢复历史", "History only", "대화 기록만 가져오기"))
                                     .size(13.0)
                                     .color(ACCENT)
                             } else if project.target_path.is_empty() {
-                                RichText::new(tr(zh, "尚未映射", "Not mapped"))
+                                RichText::new(tr(lang, "尚未映射", "Not mapped", "연결 안 됨"))
                                     .size(13.0)
                                     .color(WARNING)
                             } else {
@@ -1348,12 +1433,13 @@ impl MigrationApp {
                                 if bool_control(
                                     ui,
                                     &mut history,
-                                    tr(zh, "仅恢复历史", "History only"),
+                                    tr(lang, "仅恢复历史", "History only", "대화 기록만 가져오기"),
                                 )
                                 .on_hover_text(tr(
-                                    zh,
+                                    lang,
                                     "不绑定实际项目目录，仅恢复可查看的会话历史",
                                     "Restore viewable history without binding a real project folder",
+                                    "프로젝트 폴더와 연결하지 않고 대화 기록을 복원합니다",
                                 ))
                                     .changed()
                                 {
@@ -1369,9 +1455,10 @@ impl MigrationApp {
                                 LineIcon::Warning,
                                 WARNING,
                                 tr(
-                                    zh,
+                                    lang,
                                     "请选择本机项目文件夹，或设为仅恢复历史",
                                     "Choose a local project folder or enable history-only mode",
+                                    "현재 프로젝트 폴더를 지정하거나 대화 기록만 가져오세요",
                                 ),
                             );
                         }
@@ -1388,7 +1475,7 @@ impl MigrationApp {
                             }
                             ui.vertical(|ui| {
                                 ui.label(if session.source.thread.title.is_empty() {
-                                    RichText::new(tr(zh, "未命名会话", "Untitled session"))
+                                    RichText::new(tr(lang, "未命名会话", "Untitled session", "제목 없는 세션"))
                                         .size(14.0)
                                         .strong()
                                         .color(TEXT)
@@ -1403,9 +1490,9 @@ impl MigrationApp {
                                         "{}  ·  {}",
                                         format_date(session.source.thread.updated_at),
                                         if session.source.thread.archived {
-                                            tr(zh, "已归档", "Archived")
+                                            tr(lang, "已归档", "Archived", "보관됨")
                                         } else {
-                                            tr(zh, "活动会话", "Active")
+                                            tr(lang, "活动会话", "Active", "활성")
                                         }
                                     ))
                                     .size(12.0)
@@ -1421,7 +1508,7 @@ impl MigrationApp {
     }
 
     fn preview_step(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
+        let lang = self.language();
         let Some(plan) = self.plan.clone() else {
             self.step = ImportStep::Select;
             return;
@@ -1438,10 +1525,14 @@ impl MigrationApp {
             .count();
         let skip_count = plan.threads.len() - import_count;
         ui.horizontal(|ui| {
-            summary_metric(ui, tr(zh, "选择会话", "Selected"), plan.threads.len());
-            summary_metric(ui, tr(zh, "将导入", "Import"), import_count);
-            summary_metric(ui, tr(zh, "将跳过", "Skip"), skip_count);
-            summary_metric(ui, tr(zh, "冲突", "Conflicts"), plan.conflicts);
+            summary_metric(
+                ui,
+                tr(lang, "选择会话", "Selected", "선택:"),
+                plan.threads.len(),
+            );
+            summary_metric(ui, tr(lang, "将导入", "Import", "가져오기"), import_count);
+            summary_metric(ui, tr(lang, "将跳过", "Skip", "건너뛰기"), skip_count);
+            summary_metric(ui, tr(lang, "冲突", "Conflicts", "충돌"), plan.conflicts);
         });
         ui.add_space(12.0);
 
@@ -1463,9 +1554,10 @@ impl MigrationApp {
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(tr(
-                            zh,
+                            lang,
                             "导入到以下本机项目",
                             "Import into these local projects",
+                            "다음 로컬 프로젝트에 가져오기",
                         ))
                         .size(15.0)
                         .strong()
@@ -1494,9 +1586,14 @@ impl MigrationApp {
                                             line_icon(ui, LineIcon::Folder, 17.0, ACCENT);
                                             optical_label(
                                                 ui,
-                                                RichText::new(tr(zh, "本机项目", "Local project"))
-                                                    .size(12.0)
-                                                    .color(MUTED),
+                                                RichText::new(tr(
+                                                    lang,
+                                                    "本机项目",
+                                                    "Local project",
+                                                    "현재 프로젝트",
+                                                ))
+                                                .size(12.0)
+                                                .color(MUTED),
                                             );
                                             optical_label(
                                                 ui,
@@ -1513,7 +1610,12 @@ impl MigrationApp {
                                                         &format!(
                                                             "{} {}",
                                                             threads.len(),
-                                                            tr(zh, "个会话", "sessions")
+                                                            tr(
+                                                                lang,
+                                                                "个会话",
+                                                                "sessions",
+                                                                "개 세션"
+                                                            )
                                                         ),
                                                         true,
                                                     );
@@ -1525,7 +1627,7 @@ impl MigrationApp {
                                 for thread in threads {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.add_space(18.0);
-                                        action_badge(ui, &thread.action, zh);
+                                        action_badge(ui, &thread.action, lang);
                                         ui.label(
                                             RichText::new(if thread.thread.title.is_empty() {
                                                 &thread.thread.id
@@ -1558,7 +1660,7 @@ impl MigrationApp {
                         ui,
                         &format!(
                             "{} ({})",
-                            tr(zh, "确认导入", "Confirm import"),
+                            tr(lang, "确认导入", "Confirm import", "가져오기 확인"),
                             plan.threads.len()
                         ),
                         !self.busy,
@@ -1567,7 +1669,8 @@ impl MigrationApp {
                     {
                         self.confirm_import = true;
                     }
-                    if secondary_button(ui, None, tr(zh, "返回修改", "Back")).clicked() {
+                    if secondary_button(ui, None, tr(lang, "返回修改", "Back", "뒤로")).clicked()
+                    {
                         self.step = ImportStep::Select;
                         self.plan = None;
                     }
@@ -1577,9 +1680,10 @@ impl MigrationApp {
                             LineIcon::Warning,
                             MUTED,
                             tr(
-                                zh,
+                                lang,
                                 "导入前请关闭 Codex 应用和所有 Codex CLI 会话",
                                 "Quit Codex and all Codex CLI sessions before importing",
+                                "가져오기 전에 Codex 앱과 모든 Codex CLI 세션을 종료하세요",
                             ),
                         );
                     });
@@ -1590,43 +1694,60 @@ impl MigrationApp {
     }
 
     fn export_page(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
+        let lang = self.language();
         page_title(
             ui,
-            tr(zh, "导出完整 Codex 备份", "Export full Codex backup"),
+            tr(lang, "导出完整 Codex 备份", "Export full Codex backup", "Codex 전체 백업 내보내기"),
             tr(
-                zh,
+                lang,
                 "将本机 .codex 文件夹的全部内容复制到所选位置，保留数据库、会话和配置。",
                 "Copy the complete local .codex folder, including databases, sessions, and settings.",
+                "데이터베이스, 세션, 설정을 포함한 로컬 .codex 폴더를 복사합니다.",
             ),
         );
         card(ui, |ui| {
             folder_row(
                 ui,
-                tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
+                tr(
+                    lang,
+                    "本机 Codex 文件夹",
+                    "Local Codex folder",
+                    "현재 기기의 Codex 폴더",
+                ),
                 &mut self.export_source,
-                tr(zh, "选择来源", "Choose source"),
+                tr(lang, "选择来源", "Choose source", "원본 선택"),
             );
             ui.add_space(16.0);
             folder_row(
                 ui,
-                tr(zh, "导出到父目录", "Export parent folder"),
+                tr(
+                    lang,
+                    "导出到父目录",
+                    "Export parent folder",
+                    "내보낼 상위 폴더",
+                ),
                 &mut self.export_parent,
-                tr(zh, "选择位置", "Choose location"),
+                tr(lang, "选择位置", "Choose location", "저장 위치 선택"),
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(tr(
-                        zh,
+                        lang,
                         "将创建：所选目录/Codex_backup/",
                         "Creates: selected folder/Codex_backup/",
+                        "생성 위치: 선택한 폴더/Codex_backup/",
                     ))
                     .small()
                     .color(MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_action(ui, tr(zh, "导出备份", "Export backup"), !self.busy).clicked()
+                    if primary_action(
+                        ui,
+                        tr(lang, "导出备份", "Export backup", "백업 내보내기"),
+                        !self.busy,
+                    )
+                    .clicked()
                     {
                         self.export();
                     }
@@ -1638,36 +1759,53 @@ impl MigrationApp {
                 LineIcon::Warning,
                 WARNING,
                 tr(
-                    zh,
+                    lang,
                     "登录凭据不会导出，但备份仍包含私密对话、配置和日志；请勿公开分享，导出前请关闭 Codex。",
                     "Login credentials are excluded, but the backup still contains private conversations, settings, and logs. Do not share it publicly, and quit Codex before exporting.",
+                    "로그인 자격 증명 파일은 제외되지만 백업에 비공개 대화, 설정, 로그가 담길 수 있습니다. 공개하지 말고, 내보내기 전에 Codex를 종료하세요.",
                 ),
             );
         });
     }
 
     fn repair_page(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
+        let lang = self.language();
         page_title(
             ui,
-            tr(zh, "修复现有会话路径", "Repair existing session paths"),
             tr(
-                zh,
+                lang,
+                "修复现有会话路径",
+                "Repair existing session paths",
+                "기존 세션 경로 복구",
+            ),
+            tr(
+                lang,
                 "用于直接复制或同步 .codex 后，将旧设备项目路径重新绑定到本机目录。",
                 "Rebind project paths after copying or syncing a .codex folder between devices.",
+                "기기 간 .codex 폴더를 옮기거나 동기화한 뒤 프로젝트 경로를 다시 연결하세요.",
             ),
         );
         card(ui, |ui| {
             folder_row(
                 ui,
-                tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
+                tr(
+                    lang,
+                    "本机 Codex 文件夹",
+                    "Local Codex folder",
+                    "현재 기기의 Codex 폴더",
+                ),
                 &mut self.target_folder,
-                tr(zh, "选择目录", "Choose folder"),
+                tr(lang, "选择目录", "Choose folder", "폴더 선택"),
             );
             ui.add_space(12.0);
             if primary_action(
                 ui,
-                tr(zh, "读取现有会话", "Load existing sessions"),
+                tr(
+                    lang,
+                    "读取现有会话",
+                    "Load existing sessions",
+                    "기존 세션 불러오기",
+                ),
                 !self.busy,
             )
             .clicked()
@@ -1681,17 +1819,29 @@ impl MigrationApp {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let mut show_all = self.show_all_repair_projects;
-            if bool_control(ui, &mut show_all, tr(zh, "全部项目", "All projects")).changed() {
+            if bool_control(
+                ui,
+                &mut show_all,
+                tr(lang, "全部项目", "All projects", "모든 프로젝트"),
+            )
+            .changed()
+            {
                 self.show_all_repair_projects = show_all;
             }
             ui.label(
                 RichText::new(if self.show_all_repair_projects {
-                    tr(zh, "正在显示全部项目", "Showing all projects")
+                    tr(
+                        lang,
+                        "正在显示全部项目",
+                        "Showing all projects",
+                        "모든 프로젝트를 표시하는 중",
+                    )
                 } else {
                     tr(
-                        zh,
+                        lang,
                         "仅显示旧路径在本机不存在的项目",
                         "Showing only projects whose old path is missing",
+                        "이전 경로가 없는 프로젝트만 표시하는 중",
                     )
                 })
                 .size(12.0)
@@ -1701,30 +1851,41 @@ impl MigrationApp {
         ui.add_space(8.0);
         card(ui, |ui| {
             ui.label(
-                RichText::new(tr(zh, "父目录批量映射", "Parent-folder mapping"))
-                    .size(15.0)
-                    .strong()
-                    .color(TEXT),
+                RichText::new(tr(
+                    lang,
+                    "父目录批量映射",
+                    "Parent-folder mapping",
+                    "상위 폴더 연결",
+                ))
+                .size(15.0)
+                .strong()
+                .color(TEXT),
             );
             ui.label(
                 RichText::new(tr(
-                    zh,
+                    lang,
                     "例如将 /Volumes/Data/Project 下的全部项目自动匹配到 ~/Documents/Project。",
                     "Example: map every project under /Volumes/Data/Project to ~/Documents/Project.",
+                    "예: /Volumes/Data/Project 아래 모든 프로젝트를 ~/Documents/Project에 연결합니다.",
                 ))
                 .size(12.0)
                 .color(MUTED),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label(tr(zh, "旧父目录", "Old parent"));
+                ui.label(tr(lang, "旧父目录", "Old parent", "이전 상위 폴더"));
                 ui.text_edit_singleline(&mut self.parent_source);
-                ui.label(tr(zh, "新父目录", "New parent"));
+                ui.label(tr(lang, "新父目录", "New parent", "새 상위 폴더"));
                 ui.text_edit_singleline(&mut self.parent_target);
                 if icon_text_button(
                     ui,
                     LineIcon::Folder,
-                    tr(zh, "选择新父目录", "Choose new parent"),
+                    tr(
+                        lang,
+                        "选择新父目录",
+                        "Choose new parent",
+                        "새 상위 폴더 선택",
+                    ),
                 )
                 .clicked()
                 {
@@ -1732,7 +1893,9 @@ impl MigrationApp {
                         self.parent_target = path.to_string_lossy().into_owned();
                     }
                 }
-                if secondary_button(ui, None, tr(zh, "自动匹配", "Auto match")).clicked() {
+                if secondary_button(ui, None, tr(lang, "自动匹配", "Auto match", "자동 연결"))
+                    .clicked()
+                {
                     self.apply_parent_mapping();
                 }
             });
@@ -1749,15 +1912,16 @@ impl MigrationApp {
                     .filter(|project| show_all || project_has_path_problem(project))
                 {
                     visible += 1;
-                    repair_project_row(ui, project, zh);
+                    repair_project_row(ui, project, lang);
                     ui.add_space(8.0);
                 }
                 if visible == 0 {
                     ui.label(
                         RichText::new(tr(
-                            zh,
+                            lang,
                             "没有发现路径有问题的项目。",
                             "No projects with path problems were found.",
+                            "경로에 문제가 있는 프로젝트가 없습니다.",
                         ))
                         .color(MUTED),
                     );
@@ -1773,14 +1937,14 @@ impl MigrationApp {
             ui.label(format!(
                 "{} {} · {} {}",
                 selected,
-                tr(zh, "个会话", "sessions"),
+                tr(lang, "个会话", "sessions", "개 세션"),
                 pending,
-                tr(zh, "个路径待处理", "paths pending")
+                tr(lang, "个路径待处理", "paths pending", "개 경로 미지정")
             ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_action(
                     ui,
-                    tr(zh, "应用路径修复", "Apply path repair"),
+                    tr(lang, "应用路径修复", "Apply path repair", "경로 복구 적용"),
                     selected > 0 && pending == 0 && !self.busy,
                 )
                 .clicked()
@@ -1792,27 +1956,43 @@ impl MigrationApp {
     }
 
     fn html_page(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
+        let lang = self.language();
         page_title(
             ui,
-            tr(zh, "导出会话为 HTML", "Export sessions as HTML"),
             tr(
-                zh,
+                lang,
+                "导出会话为 HTML",
+                "Export sessions as HTML",
+                "세션을 HTML로 내보내기",
+            ),
+            tr(
+                lang,
                 "每个会话会导出到对应项目下的 Codex_sessions 文件夹。",
                 "Each session is exported to a Codex_sessions folder inside its project.",
+                "각 세션을 프로젝트의 Codex_sessions 폴더에 내보냅니다.",
             ),
         );
         card(ui, |ui| {
             folder_row(
                 ui,
-                tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
+                tr(
+                    lang,
+                    "本机 Codex 文件夹",
+                    "Local Codex folder",
+                    "현재 기기의 Codex 폴더",
+                ),
                 &mut self.target_folder,
-                tr(zh, "选择目录", "Choose folder"),
+                tr(lang, "选择目录", "Choose folder", "폴더 선택"),
             );
             ui.add_space(12.0);
             if primary_action(
                 ui,
-                tr(zh, "读取本机会话", "Load local sessions"),
+                tr(
+                    lang,
+                    "读取本机会话",
+                    "Load local sessions",
+                    "로컬 세션 불러오기",
+                ),
                 !self.busy,
             )
             .clicked()
@@ -1823,16 +2003,31 @@ impl MigrationApp {
             folder_row(
                 ui,
                 tr(
-                    zh,
+                    lang,
                     "自定义导出位置（留空则导出到各项目/Codex_sessions）",
                     "Custom export folder (leave empty for each project/Codex_sessions)",
+                    "내보낼 폴더 지정 (비우면 각 프로젝트의 Codex_sessions)",
                 ),
                 &mut self.html_export_folder,
-                tr(zh, "选择导出位置", "Choose export folder"),
+                tr(
+                    lang,
+                    "选择导出位置",
+                    "Choose export folder",
+                    "내보낼 폴더 선택",
+                ),
             );
             if !self.html_export_folder.is_empty()
-                && secondary_button(ui, None, tr(zh, "恢复默认位置", "Use default folders"))
-                    .clicked()
+                && secondary_button(
+                    ui,
+                    None,
+                    tr(
+                        lang,
+                        "恢复默认位置",
+                        "Use default folders",
+                        "기본 폴더 사용",
+                    ),
+                )
+                .clicked()
             {
                 self.html_export_folder.clear();
             }
@@ -1843,14 +2038,21 @@ impl MigrationApp {
         ui.add_space(12.0);
         let all_state = projects_selection_state(&self.html_projects);
         ui.horizontal(|ui| {
-            if selection_control(ui, all_state, tr(zh, "全部选择", "Select all")).clicked() {
+            if selection_control(
+                ui,
+                all_state,
+                tr(lang, "全部选择", "Select all", "모두 선택"),
+            )
+            .clicked()
+            {
                 set_projects_selected(&mut self.html_projects, all_state != CheckState::All);
             }
             ui.label(
                 RichText::new(tr(
-                    zh,
+                    lang,
                     "默认不选择任何会话",
                     "No sessions are selected by default",
+                    "기본적으로 세션이 선택되어 있지 않습니다",
                 ))
                 .size(12.0)
                 .color(MUTED),
@@ -1876,7 +2078,7 @@ impl MigrationApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for project in &mut self.html_projects {
-                        session_selection_card(ui, project, zh);
+                        session_selection_card(ui, project, lang);
                         ui.add_space(8.0);
                     }
                 });
@@ -1887,7 +2089,7 @@ impl MigrationApp {
                 if selection_control(
                     ui,
                     projects_selection_state(&self.html_projects),
-                    tr(zh, "全部选择", "Select all"),
+                    tr(lang, "全部选择", "Select all", "모두 선택"),
                 )
                 .clicked()
                 {
@@ -1898,12 +2100,12 @@ impl MigrationApp {
                 ui.label(format!(
                     "{} {}",
                     selected,
-                    tr(zh, "个会话已选择", "sessions selected")
+                    tr(lang, "个会话已选择", "sessions selected", "개 세션 선택됨")
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if primary_action(
                         ui,
-                        tr(zh, "导出 HTML", "Export HTML"),
+                        tr(lang, "导出 HTML", "Export HTML", "HTML 내보내기"),
                         selected > 0 && !self.busy,
                     )
                     .clicked()
@@ -1917,19 +2119,20 @@ impl MigrationApp {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
+        let lang = self.language();
         page_title(
             ui,
-            tr(zh, "设置", "Settings"),
+            tr(lang, "设置", "Settings", "설정"),
             tr(
-                zh,
+                lang,
                 "界面语言默认跟随电脑系统，也可以手动切换。",
                 "The interface follows the system language by default and can be overridden.",
+                "기본값은 시스템 언어입니다. 여기에서 변경할 수 있습니다.",
             ),
         );
         card(ui, |ui| {
             ui.label(
-                RichText::new(tr(zh, "界面语言", "Interface language"))
+                RichText::new(tr(lang, "界面语言", "Interface language", "화면 언어"))
                     .size(15.0)
                     .strong(),
             );
@@ -1939,7 +2142,7 @@ impl MigrationApp {
                 .radio_value(
                     &mut self.settings.language,
                     LanguagePreference::System,
-                    tr(zh, "跟随系统", "Follow system"),
+                    tr(lang, "跟随系统", "Follow system", "시스템 언어 사용"),
                 )
                 .changed();
             changed |= ui
@@ -1956,14 +2159,22 @@ impl MigrationApp {
                     "English",
                 )
                 .changed();
+            changed |= ui
+                .radio_value(
+                    &mut self.settings.language,
+                    LanguagePreference::Korean,
+                    "한국어",
+                )
+                .changed();
             if changed {
                 if let Err(error) = self.settings.save() {
                     self.error = Some(error.to_string());
                 } else {
                     self.status = tr(
-                        self.chinese(),
+                        self.language(),
                         "语言设置已保存",
                         "Language preference saved",
+                        "언어 설정을 저장했습니다",
                     )
                     .to_owned();
                 }
@@ -1972,42 +2183,63 @@ impl MigrationApp {
     }
 
     fn recovery_page(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
+        let lang = self.language();
         page_title(
             ui,
-            tr(zh, "诊断与回滚", "Diagnostics and rollback"),
             tr(
-                zh,
+                lang,
+                "诊断与回滚",
+                "Diagnostics and rollback",
+                "진단 및 롤백",
+            ),
+            tr(
+                lang,
                 "验证本机 Codex 会话索引，或恢复一次导入前的安全快照。",
                 "Verify local session indexes or restore a pre-import snapshot.",
+                "로컬 세션 인덱스를 검증하거나 가져오기 전 스냅샷을 복원합니다.",
             ),
         );
         card(ui, |ui| {
             folder_row(
                 ui,
-                tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
+                tr(
+                    lang,
+                    "本机 Codex 文件夹",
+                    "Local Codex folder",
+                    "현재 기기의 Codex 폴더",
+                ),
                 &mut self.target_folder,
-                tr(zh, "选择目录", "Choose folder"),
+                tr(lang, "选择目录", "Choose folder", "폴더 선택"),
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if secondary_button(
                     ui,
                     Some(LineIcon::Recovery),
-                    tr(zh, "快速诊断", "Quick diagnostics"),
+                    tr(lang, "快速诊断", "Quick diagnostics", "빠른 진단"),
                 )
                 .clicked()
                 {
                     self.diagnose(false);
                 }
-                if primary_action(ui, tr(zh, "完整验证", "Full verification"), !self.busy).clicked()
+                if primary_action(
+                    ui,
+                    tr(lang, "完整验证", "Full verification", "전체 검증"),
+                    !self.busy,
+                )
+                .clicked()
                 {
                     self.diagnose(true);
                 }
                 if secondary_button(
                     ui,
                     Some(LineIcon::Recovery),
-                    tr(zh, "刷新回滚事务", "Refresh transactions"),
+                    tr(
+                        lang,
+                        "刷新回滚事务",
+                        "Refresh transactions",
+                        "작업 목록 새로고침",
+                    ),
                 )
                 .clicked()
                 {
@@ -2018,26 +2250,41 @@ impl MigrationApp {
         if let Some(report) = &self.diagnostic {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                summary_metric(ui, tr(zh, "活动会话", "Active"), report.active_rollouts);
-                summary_metric(ui, tr(zh, "归档会话", "Archived"), report.archived_rollouts);
                 summary_metric(
                     ui,
-                    tr(zh, "数据库会话", "Database"),
+                    tr(lang, "活动会话", "Active", "활성"),
+                    report.active_rollouts,
+                );
+                summary_metric(
+                    ui,
+                    tr(lang, "归档会话", "Archived", "보관됨"),
+                    report.archived_rollouts,
+                );
+                summary_metric(
+                    ui,
+                    tr(lang, "数据库会话", "Database", "데이터베이스"),
                     report.database_threads,
                 );
-                summary_metric(ui, tr(zh, "问题", "Issues"), report.issues.len());
+                summary_metric(ui, tr(lang, "问题", "Issues", "문제"), report.issues.len());
             });
         }
         ui.add_space(14.0);
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(tr(zh, "导入事务", "Import transactions"));
+                ui.strong(tr(
+                    lang,
+                    "导入事务",
+                    "Import transactions",
+                    "가져오기 작업 내역",
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let state = transaction_selection_state(
                         &self.transactions,
                         &self.selected_transactions,
                     );
-                    if selection_control(ui, state, tr(zh, "全选", "Select all")).clicked() {
+                    if selection_control(ui, state, tr(lang, "全选", "Select all", "모두 선택"))
+                        .clicked()
+                    {
                         if state == CheckState::All {
                             self.selected_transactions.clear();
                         } else {
@@ -2078,7 +2325,13 @@ impl MigrationApp {
             }
             if self.transactions.is_empty() {
                 ui.label(
-                    RichText::new(tr(zh, "暂无迁移事务", "No migration transactions")).color(MUTED),
+                    RichText::new(tr(
+                        lang,
+                        "暂无迁移事务",
+                        "No migration transactions",
+                        "이전 작업 내역 없음",
+                    ))
+                    .color(MUTED),
                 );
             }
             ui.add_space(12.0);
@@ -2086,9 +2339,9 @@ impl MigrationApp {
                 ui.label(
                     RichText::new(format!(
                         "{} {} {}",
-                        tr(zh, "已选择", "Selected"),
+                        tr(lang, "已选择", "Selected", "선택:"),
                         self.selected_transactions.len(),
-                        tr(zh, "个备份", "backups")
+                        tr(lang, "个备份", "backups", "개 백업")
                     ))
                     .size(12.0)
                     .color(MUTED),
@@ -2098,8 +2351,13 @@ impl MigrationApp {
                         .add_enabled(
                             !self.selected_transactions.is_empty() && !self.busy,
                             egui::Button::new(
-                                RichText::new(tr(zh, "删除所选备份", "Delete selected backups"))
-                                    .color(DANGER),
+                                RichText::new(tr(
+                                    lang,
+                                    "删除所选备份",
+                                    "Delete selected backups",
+                                    "선택한 백업 삭제",
+                                ))
+                                .color(DANGER),
                             ),
                         )
                         .clicked()
@@ -2111,9 +2369,10 @@ impl MigrationApp {
                             self.selected_transaction.is_some() && !self.busy,
                             egui::Button::new(
                                 RichText::new(tr(
-                                    zh,
+                                    lang,
                                     "回滚当前事务",
                                     "Rollback current transaction",
+                                    "현재 작업 롤백",
                                 ))
                                 .color(DANGER),
                             ),
@@ -2128,26 +2387,27 @@ impl MigrationApp {
     }
 
     fn confirmation_windows(&mut self, context: &egui::Context) {
-        let zh = self.chinese();
+        let lang = self.language();
         let mut import_confirmed = false;
         if self.confirm_import {
             confirmation(
                 context,
                 ConfirmationSpec {
-                    title: tr(zh, "确认导入", "Confirm import"),
+                    title: tr(lang, "确认导入", "Confirm import", "가져오기 확인"),
                     message: tr(
-                        zh,
+                        lang,
                         "即将把所选会话写入本机 Codex。开始前请关闭 Codex 应用和所有 Codex CLI 会话。",
                         "Selected sessions will be written to local Codex. Quit Codex and all CLI sessions first.",
+                        "선택한 세션을 현재 기기의 Codex에 씁니다. 먼저 Codex 앱과 모든 CLI 세션을 종료하세요.",
                     ),
                     details: &[
-                        tr(zh, "先创建 SQLite 回滚快照", "Create a SQLite rollback snapshot"),
-                        tr(zh, "复制并注册所选会话", "Copy and register selected sessions"),
-                        tr(zh, "任何步骤失败都会自动恢复", "Automatically restore on failure"),
+                        tr(lang, "先创建 SQLite 回滚快照", "Create a SQLite rollback snapshot", "SQLite 롤백 스냅샷 만들기"),
+                        tr(lang, "复制并注册所选会话", "Copy and register selected sessions", "선택한 세션 복사 및 등록"),
+                        tr(lang, "任何步骤失败都会自动恢复", "Automatically restore on failure", "실패 시 자동 복원"),
                     ],
-                    action: tr(zh, "确认导入", "Confirm import"),
+                    action: tr(lang, "确认导入", "Confirm import", "가져오기 확인"),
                     destructive: false,
-                    chinese: zh,
+                    language: lang,
                 },
                 &mut self.confirm_import,
                 || import_confirmed = true,
@@ -2162,27 +2422,30 @@ impl MigrationApp {
             confirmation(
                 context,
                 ConfirmationSpec {
-                    title: tr(zh, "确认回滚", "Confirm rollback"),
+                    title: tr(lang, "确认回滚", "Confirm rollback", "롤백 확인"),
                     message: tr(
-                        zh,
+                        lang,
                         "该操作会撤销所选迁移事务，并恢复到导入开始前的状态。",
                         "This restores the state from before the selected import transaction.",
+                        "선택한 가져오기 작업을 실행하기 전 상태로 복원합니다.",
                     ),
                     details: &[
                         tr(
-                            zh,
+                            lang,
                             "恢复导入前的数据库快照",
                             "Restore the database snapshot",
+                            "데이터베이스 스냅샷 복원",
                         ),
                         tr(
-                            zh,
+                            lang,
                             "删除本次新增的会话文件",
                             "Remove newly added session files",
+                            "새로 추가된 세션 파일 제거",
                         ),
                     ],
-                    action: tr(zh, "确认回滚", "Confirm rollback"),
+                    action: tr(lang, "确认回滚", "Confirm rollback", "롤백 확인"),
                     destructive: true,
-                    chinese: zh,
+                    language: lang,
                 },
                 &mut self.confirm_rollback,
                 || rollback_confirmed = true,
@@ -2197,29 +2460,41 @@ impl MigrationApp {
             let count = self.selected_transactions.len();
             let message = format!(
                 "{} {} {}{}",
-                tr(zh, "即将永久删除所选的", "Permanently delete the selected"),
-                count,
-                tr(zh, "个回滚备份", "rollback backups"),
                 tr(
-                    zh,
+                    lang,
+                    "即将永久删除所选的",
+                    "Permanently delete the selected",
+                    "영구 삭제 대상:"
+                ),
+                count,
+                tr(lang, "个回滚备份", "rollback backups", "개 롤백 백업"),
+                tr(
+                    lang,
                     "。删除后无法再使用这些快照回滚。",
-                    ". They cannot be used again."
+                    ". They cannot be used again.",
+                    ". 삭제 후에는 복원에 사용할 수 없습니다.",
                 )
             );
             let detail = tr(
-                zh,
+                lang,
                 "只删除 migration_transactions 中的备份，不修改当前会话",
                 "Only backup data is removed; current sessions are unchanged",
+                "백업만 삭제되며 현재 세션은 바뀌지 않습니다",
             );
             confirmation(
                 context,
                 ConfirmationSpec {
-                    title: tr(zh, "确认删除回滚数据", "Delete rollback data"),
+                    title: tr(
+                        lang,
+                        "确认删除回滚数据",
+                        "Delete rollback data",
+                        "롤백 데이터 삭제",
+                    ),
                     message: &message,
                     details: &[detail],
-                    action: tr(zh, "永久删除", "Delete permanently"),
+                    action: tr(lang, "永久删除", "Delete permanently", "영구 삭제"),
                     destructive: true,
-                    chinese: zh,
+                    language: lang,
                 },
                 &mut self.confirm_delete_transactions,
                 || delete_confirmed = true,
@@ -2234,19 +2509,20 @@ impl MigrationApp {
             confirmation(
                 context,
                 ConfirmationSpec {
-                    title: tr(zh, "确认修复路径", "Confirm path repair"),
+                    title: tr(lang, "确认修复路径", "Confirm path repair", "경로 복구 확인"),
                     message: tr(
-                        zh,
+                        lang,
                         "将修改所选会话的项目路径、会话索引和 SQLite 元数据。请先完全关闭 Codex。",
                         "Selected session paths, session index entries, and SQLite metadata will be updated. Quit Codex first.",
+                        "선택한 세션 경로, 세션 인덱스, SQLite 메타데이터를 갱신합니다. 먼저 Codex를 종료하세요.",
                     ),
                     details: &[
-                        tr(zh, "创建可回滚备份", "Create a rollback backup"),
-                        tr(zh, "只修改结构化路径，不修改对话正文", "Change structured paths only"),
+                        tr(lang, "创建可回滚备份", "Create a rollback backup", "롤백 백업 만들기"),
+                        tr(lang, "只修改结构化路径，不修改对话正文", "Change structured paths only", "구조화된 경로만 변경"),
                     ],
-                    action: tr(zh, "应用修复", "Apply repair"),
+                    action: tr(lang, "应用修复", "Apply repair", "복구 적용"),
                     destructive: false,
-                    chinese: zh,
+                    language: lang,
                 },
                 &mut self.confirm_rebind,
                 || rebind_confirmed = true,
@@ -2258,14 +2534,14 @@ impl MigrationApp {
 
         if let Some(summary) = self.import_completion.clone() {
             let mut close = false;
-            import_success_modal(context, &summary, &mut close, zh);
+            import_success_modal(context, &summary, &mut close, lang);
             if close {
                 self.import_completion = None;
             }
         }
         if let Some(notice) = self.completion_notice.clone() {
             let mut close = false;
-            completion_notice_modal(context, &notice, &mut close, zh);
+            completion_notice_modal(context, &notice, &mut close, lang);
             if close {
                 self.completion_notice = None;
             }
@@ -2446,7 +2722,7 @@ fn project_has_path_problem(project: &UiProject) -> bool {
     !Path::new(&project.original_cwd).is_dir()
 }
 
-fn repair_project_row(ui: &mut egui::Ui, project: &mut UiProject, zh: bool) {
+fn repair_project_row(ui: &mut egui::Ui, project: &mut UiProject, lang: LanguagePreference) {
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
@@ -2466,7 +2742,12 @@ fn repair_project_row(ui: &mut egui::Ui, project: &mut UiProject, zh: bool) {
                     );
                     ui.label(
                         RichText::new(if project.target_path.is_empty() {
-                            tr(zh, "尚未匹配本机目录", "No local folder matched")
+                            tr(
+                                lang,
+                                "尚未匹配本机目录",
+                                "No local folder matched",
+                                "일치하는 로컬 폴더가 없습니다",
+                            )
                         } else {
                             &project.target_path
                         })
@@ -2479,8 +2760,12 @@ fn repair_project_row(ui: &mut egui::Ui, project: &mut UiProject, zh: bool) {
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_text_button(ui, LineIcon::Folder, tr(zh, "选择文件夹", "Choose folder"))
-                        .clicked()
+                    if icon_text_button(
+                        ui,
+                        LineIcon::Folder,
+                        tr(lang, "选择文件夹", "Choose folder", "폴더 선택"),
+                    )
+                    .clicked()
                     {
                         if let Some(path) = rfd::FileDialog::new().pick_folder() {
                             project.target_path = path.to_string_lossy().into_owned();
@@ -2491,7 +2776,7 @@ fn repair_project_row(ui: &mut egui::Ui, project: &mut UiProject, zh: bool) {
         });
 }
 
-fn session_selection_card(ui: &mut egui::Ui, project: &mut UiProject, zh: bool) {
+fn session_selection_card(ui: &mut egui::Ui, project: &mut UiProject, lang: LanguagePreference) {
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
@@ -2516,7 +2801,7 @@ fn session_selection_card(ui: &mut egui::Ui, project: &mut UiProject, zh: bool) 
                     ui.label(format!(
                         "{} {}",
                         project.selected_count(),
-                        tr(zh, "个已选", "selected")
+                        tr(lang, "个已选", "selected", "개 선택됨")
                     ));
                 });
             });
@@ -2541,11 +2826,16 @@ fn session_selection_card(ui: &mut egui::Ui, project: &mut UiProject, zh: bool) 
         });
 }
 
-fn tr<'a>(chinese: bool, chinese_text: &'a str, english_text: &'a str) -> &'a str {
-    if chinese {
-        chinese_text
-    } else {
-        english_text
+fn tr<'a>(
+    language: LanguagePreference,
+    chinese: &'a str,
+    english: &'a str,
+    korean: &'a str,
+) -> &'a str {
+    match language {
+        LanguagePreference::Chinese => chinese,
+        LanguagePreference::Korean => korean,
+        LanguagePreference::English | LanguagePreference::System => english,
     }
 }
 
@@ -2587,12 +2877,12 @@ fn page_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.add_space(16.0);
 }
 
-fn stepper(ui: &mut egui::Ui, active: ImportStep, zh: bool) {
+fn stepper(ui: &mut egui::Ui, active: ImportStep, lang: LanguagePreference) {
     ui.horizontal(|ui| {
         step(
             ui,
             "1",
-            tr(zh, "选择目录", "Choose folders"),
+            tr(lang, "选择目录", "Choose folders", "폴더 선택"),
             active != ImportStep::Choose,
             active == ImportStep::Choose,
         );
@@ -2600,7 +2890,12 @@ fn stepper(ui: &mut egui::Ui, active: ImportStep, zh: bool) {
         step(
             ui,
             "2",
-            tr(zh, "映射与选择", "Map and select"),
+            tr(
+                lang,
+                "映射与选择",
+                "Map and select",
+                "경로 연결 및 세션 선택",
+            ),
             active == ImportStep::Preview,
             active == ImportStep::Select,
         );
@@ -2608,7 +2903,7 @@ fn stepper(ui: &mut egui::Ui, active: ImportStep, zh: bool) {
         step(
             ui,
             "3",
-            tr(zh, "确认导入", "Confirm import"),
+            tr(lang, "确认导入", "Confirm import", "가져오기 확인"),
             false,
             active == ImportStep::Preview,
         );
@@ -3050,7 +3345,7 @@ fn confirmation(
         details,
         action,
         destructive,
-        chinese,
+        language,
     } = spec;
     let response = egui::Modal::new(egui::Id::new(("confirmation", title)))
         .backdrop_color(Color32::from_black_alpha(72))
@@ -3089,9 +3384,14 @@ fn confirmation(
                     optical_label(ui, RichText::new(title).size(18.0).strong().color(TEXT));
                     ui.label(
                         RichText::new(if destructive {
-                            tr(chinese, "请确认此操作", "Confirm this action")
+                            tr(
+                                language,
+                                "请确认此操作",
+                                "Confirm this action",
+                                "이 작업을 확인하세요",
+                            )
                         } else {
-                            tr(chinese, "最后一步", "Final step")
+                            tr(language, "最后一步", "Final step", "마지막 단계")
                         })
                         .size(12.0)
                         .color(MUTED),
@@ -3134,7 +3434,8 @@ fn confirmation(
                     *open = false;
                     confirm();
                 }
-                if secondary_button(ui, None, tr(chinese, "取消", "Cancel")).clicked() {
+                if secondary_button(ui, None, tr(language, "取消", "Cancel", "취소")).clicked()
+                {
                     *open = false;
                 }
             });
@@ -3148,7 +3449,7 @@ fn import_success_modal(
     context: &egui::Context,
     summary: &ImportSummary,
     close: &mut bool,
-    zh: bool,
+    lang: LanguagePreference,
 ) {
     let response = egui::Modal::new(egui::Id::new("import-success"))
         .backdrop_color(Color32::from_black_alpha(72))
@@ -3173,16 +3474,17 @@ fn import_success_modal(
                 ui.vertical(|ui| {
                     optical_label(
                         ui,
-                        RichText::new(tr(zh, "操作完成", "Operation completed"))
+                        RichText::new(tr(lang, "操作完成", "Operation completed", "작업 완료"))
                             .size(18.0)
                             .strong()
                             .color(TEXT),
                     );
                     ui.label(
                         RichText::new(tr(
-                            zh,
+                            lang,
                             "会话元数据已安全更新",
                             "Session metadata was updated safely",
+                            "세션 메타데이터를 갱신했습니다",
                         ))
                         .size(12.0)
                         .color(MUTED),
@@ -3191,11 +3493,23 @@ fn import_success_modal(
             });
             ui.add_space(18.0);
             ui.horizontal(|ui| {
-                summary_metric(ui, tr(zh, "新增会话", "New sessions"), summary.imported);
+                summary_metric(
+                    ui,
+                    tr(lang, "新增会话", "New sessions", "새 세션"),
+                    summary.imported,
+                );
                 ui.add_space(8.0);
-                summary_metric(ui, tr(zh, "刷新索引", "Refreshed"), summary.refreshed);
+                summary_metric(
+                    ui,
+                    tr(lang, "刷新索引", "Refreshed", "갱신"),
+                    summary.refreshed,
+                );
                 ui.add_space(8.0);
-                summary_metric(ui, tr(zh, "重复跳过", "Duplicates"), summary.skipped);
+                summary_metric(
+                    ui,
+                    tr(lang, "重复跳过", "Duplicates", "중복"),
+                    summary.skipped,
+                );
             });
             ui.add_space(14.0);
             egui::Frame::new()
@@ -3205,7 +3519,7 @@ fn import_success_modal(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new(tr(zh, "回滚事务", "Rollback transaction"))
+                        RichText::new(tr(lang, "回滚事务", "Rollback transaction", "롤백 작업"))
                             .size(12.0)
                             .color(MUTED),
                     );
@@ -3218,9 +3532,10 @@ fn import_success_modal(
                     ui.add_space(5.0);
                     ui.label(
                         RichText::new(tr(
-                            zh,
+                            lang,
                             "重新打开 Codex 后即可查看更新后的项目与会话。",
                             "Reopen Codex to view the updated projects and sessions.",
+                            "Codex를 다시 열어 갱신된 프로젝트와 세션을 확인하세요.",
                         ))
                         .size(13.0)
                         .color(TEXT),
@@ -3228,7 +3543,7 @@ fn import_success_modal(
                 });
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_action(ui, tr(zh, "完成", "Done"), true).clicked() {
+                if primary_action(ui, tr(lang, "完成", "Done", "닫기"), true).clicked() {
                     *close = true;
                 }
             });
@@ -3242,7 +3557,7 @@ fn completion_notice_modal(
     context: &egui::Context,
     notice: &CompletionNotice,
     close: &mut bool,
-    zh: bool,
+    lang: LanguagePreference,
 ) {
     let response = egui::Modal::new(egui::Id::new("task-completion"))
         .backdrop_color(Color32::from_black_alpha(72))
@@ -3281,7 +3596,7 @@ fn completion_notice_modal(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new(tr(zh, "输出位置", "Output location"))
+                            RichText::new(tr(lang, "输出位置", "Output location", "저장 위치"))
                                 .size(12.0)
                                 .color(MUTED),
                         );
@@ -3293,7 +3608,7 @@ fn completion_notice_modal(
             }
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_action(ui, tr(zh, "完成", "Done"), true).clicked() {
+                if primary_action(ui, tr(lang, "完成", "Done", "닫기"), true).clicked() {
                     *close = true;
                 }
             });
@@ -3303,17 +3618,32 @@ fn completion_notice_modal(
     }
 }
 
-fn action_label(action: &MergeAction, zh: bool) -> &'static str {
+fn action_label(action: &MergeAction, lang: LanguagePreference) -> &'static str {
     match action {
-        MergeAction::Import => tr(zh, "新增", "New"),
-        MergeAction::SkipIdentical => tr(zh, "重复，刷新索引", "Duplicate, refresh index"),
-        MergeAction::ReplaceWithLonger => tr(zh, "更新为较长版本", "Use longer version"),
-        MergeAction::KeepTargetLonger => tr(zh, "保留并刷新索引", "Keep and refresh"),
-        MergeAction::Conflict => tr(zh, "冲突", "Conflict"),
+        MergeAction::Import => tr(lang, "新增", "New", "새 세션"),
+        MergeAction::SkipIdentical => tr(
+            lang,
+            "重复，刷新索引",
+            "Duplicate, refresh index",
+            "중복: 인덱스 갱신",
+        ),
+        MergeAction::ReplaceWithLonger => tr(
+            lang,
+            "更新为较长版本",
+            "Use longer version",
+            "더 긴 기록 사용",
+        ),
+        MergeAction::KeepTargetLonger => tr(
+            lang,
+            "保留并刷新索引",
+            "Keep and refresh",
+            "유지 후 인덱스 갱신",
+        ),
+        MergeAction::Conflict => tr(lang, "冲突", "Conflict", "충돌"),
     }
 }
 
-fn action_badge(ui: &mut egui::Ui, action: &MergeAction, zh: bool) {
+fn action_badge(ui: &mut egui::Ui, action: &MergeAction, lang: LanguagePreference) {
     let color = action_color(action);
     let fill = match action {
         MergeAction::Import | MergeAction::ReplaceWithLonger => Color32::from_rgb(228, 241, 238),
@@ -3328,7 +3658,7 @@ fn action_badge(ui: &mut egui::Ui, action: &MergeAction, zh: bool) {
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(
-                RichText::new(action_label(action, zh))
+                RichText::new(action_label(action, lang))
                     .size(12.0)
                     .strong()
                     .color(color),
@@ -3410,21 +3740,34 @@ fn install_system_font(context: &egui::Context) {
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
     };
-    let Some(bytes) = candidates
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "hangul-fallback".to_owned(),
+        FontData::from_static(include_bytes!(
+            "../../assets/fonts/CodexMigrateHangul-Regular.otf"
+        ))
+        .into(),
+    );
+    // Append Hangul without changing the existing Latin and Chinese precedence.
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("hangul-fallback".to_owned());
+    }
+    if let Some(bytes) = candidates
         .into_iter()
         .find_map(|path| std::fs::read(path).ok())
-    else {
-        return;
-    };
-    let mut fonts = FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("system-ui".to_owned(), FontData::from_owned(bytes).into());
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "system-ui".to_owned());
+    {
+        fonts
+            .font_data
+            .insert("system-ui".to_owned(), FontData::from_owned(bytes).into());
+        let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+        proportional.insert(0, "system-ui".to_owned());
+        let hangul = proportional.pop().expect("Hangul fallback was added");
+        proportional.insert(0, hangul);
+    }
     context.set_fonts(fonts);
 }
 
