@@ -1,4 +1,5 @@
 use crate::model::ScannedThread;
+use crate::settings::LanguagePreference;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +26,20 @@ pub fn export_threads(
     selected_ids: &BTreeSet<String>,
     output_root: Option<&Path>,
 ) -> Result<HtmlExportSummary> {
+    export_threads_with_language(
+        threads,
+        selected_ids,
+        output_root,
+        LanguagePreference::English,
+    )
+}
+
+pub fn export_threads_with_language(
+    threads: &[ScannedThread],
+    selected_ids: &BTreeSet<String>,
+    output_root: Option<&Path>,
+    language: LanguagePreference,
+) -> Result<HtmlExportSummary> {
     let mut files = Vec::new();
     for thread in threads
         .iter()
@@ -46,7 +61,7 @@ pub fn export_threads(
             safe_name(&thread.record.title),
             &thread.record.id[..thread.record.id.len().min(8)]
         ));
-        fs::write(&output, render_thread(thread)?)?;
+        fs::write(&output, render_thread(thread, language)?)?;
         files.push(output.to_string_lossy().into_owned());
     }
     Ok(HtmlExportSummary {
@@ -55,7 +70,12 @@ pub fn export_threads(
     })
 }
 
-fn render_thread(thread: &ScannedThread) -> Result<String> {
+fn render_thread(thread: &ScannedThread, language: LanguagePreference) -> Result<String> {
+    let (html_lang, user_label, tool_label, image_alt) = match language {
+        LanguagePreference::Korean => ("ko", "나", "도구", "대화 이미지"),
+        LanguagePreference::Chinese => ("zh-CN", "我", "工具", "对话图片"),
+        _ => ("en", "You", "Tool", "Chat image"),
+    };
     let mut messages = Vec::<ChatEntry>::new();
     let mut seen = HashSet::<ChatEntry>::new();
     let mut seen_images = HashSet::<String>::new();
@@ -139,9 +159,9 @@ fn render_thread(thread: &ScannedThread) -> Result<String> {
     let mut body = String::new();
     for entry in messages {
         let label = if entry.tool_output {
-            "Tool"
+            tool_label
         } else if entry.role == "user" {
-            "You"
+            user_label
         } else {
             "Codex"
         };
@@ -161,7 +181,7 @@ fn render_thread(thread: &ScannedThread) -> Result<String> {
             .iter()
             .map(|url| {
                 format!(
-                    "<img class=\"chat-image\" src=\"{}\" alt=\"Chat image\" loading=\"lazy\">",
+                    "<img class=\"chat-image\" src=\"{}\" alt=\"{image_alt}\" loading=\"lazy\">",
                     html_escape(url)
                 )
             })
@@ -173,7 +193,7 @@ fn render_thread(thread: &ScannedThread) -> Result<String> {
     }
     Ok(format!(
         r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="{html_lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title}</title><style>
 :root{{--bg:#f6f7f4;--surface:#fff;--text:#272d30;--muted:#687276;--accent:#1f6f68;--border:#dcDEda}}
 *{{box-sizing:border-box}} body{{margin:0;background:var(--bg);color:var(--text);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}}

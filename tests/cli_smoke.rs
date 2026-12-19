@@ -665,3 +665,117 @@ fn portable_transfer_restores_project_then_registers_session_without_touching_ex
         .stderr(predicates::str::contains("Checksum mismatch"));
     assert_eq!(fs::read_dir(&destination).unwrap().count(), before);
 }
+
+#[test]
+fn pack_finds_projects_in_local_sessions_and_handles_bad_rollouts_and_duplicate_names() {
+    let fixture = TempDir::new().unwrap();
+    let codex = fixture.path().join("codex-source");
+    let alpha = fixture.path().join("team-a").join("서비스");
+    let beta = fixture.path().join("team-b").join("서비스");
+    let deep = alpha.join("src").join("actual");
+    fs::create_dir_all(&deep).unwrap();
+    fs::create_dir_all(&beta).unwrap();
+    fs::write(alpha.join("Cargo.toml"), b"[workspace]\n").unwrap();
+    fs::write(alpha.join("README.md"), b"root, not just the session cwd").unwrap();
+    fs::write(beta.join("output.bin"), [7, 8, 9]).unwrap();
+    let valid_a = create_rollout(
+        &codex,
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        deep.to_str().unwrap(),
+        "Deep folder",
+        false,
+    );
+    let valid_b = create_rollout(
+        &codex,
+        "11111111-2222-3333-4444-555555555555",
+        beta.to_str().unwrap(),
+        "Archived folder",
+        true,
+    );
+    create_rollout(
+        &codex,
+        "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee",
+        fixture.path().join("no-longer-exists").to_str().unwrap(),
+        "Missing folder",
+        false,
+    );
+    fs::write(
+        valid_a.parent().unwrap().join("broken-rollout.jsonl"),
+        b"invalid\n",
+    )
+    .unwrap();
+    let damaged = create_rollout(
+        &codex,
+        "cccccccc-2222-3333-4444-555555555555",
+        deep.to_str().unwrap(),
+        "Truncated tail",
+        false,
+    );
+    use std::io::Write as _;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&damaged)
+        .unwrap()
+        .write_all(b"{truncated")
+        .unwrap();
+
+    let suggestions = codex_migrate::portable::suggest_projects(&codex).unwrap();
+    assert_eq!(suggestions.folders, vec![alpha.clone(), beta.clone()]);
+    assert_eq!(suggestions.unmatched_sessions, 2);
+    let save_to = fixture.path().join("new").join("destination");
+    let command = Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("pack")
+        .arg(&codex)
+        .arg("--output-parent")
+        .arg(&save_to)
+        .assert()
+        .success();
+    let packed: serde_json::Value = serde_json::from_slice(&command.get_output().stdout).unwrap();
+    assert_eq!(packed["projects"], 2);
+    assert_eq!(packed["sessions"], 2);
+    assert_eq!(packed["omitted"], 2);
+    let bundle = Path::new(packed["folder"].as_str().unwrap());
+    assert!(bundle.join("Projects/서비스/README.md").is_file());
+    assert_eq!(
+        fs::read(bundle.join("Projects/서비스 (2)/output.bin")).unwrap(),
+        [7, 8, 9]
+    );
+    let kept = |path: &Path| {
+        bundle
+            .join("Sessions")
+            .join(path.strip_prefix(&codex).unwrap())
+    };
+    assert_eq!(
+        fs::read(kept(&valid_a)).unwrap(),
+        fs::read(&valid_a).unwrap()
+    );
+    assert_eq!(
+        fs::read(kept(&valid_b)).unwrap(),
+        fs::read(&valid_b).unwrap()
+    );
+    assert!(!kept(&damaged).exists());
+
+    let restore_to = fixture.path().join("new-restore").join("destination");
+    Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("restore")
+        .arg(bundle)
+        .arg("--files-only")
+        .arg("--output-parent")
+        .arg(&restore_to)
+        .assert()
+        .success();
+    assert_eq!(fs::read_dir(&restore_to).unwrap().count(), 1);
+
+    let invalid = alpha.join("nested").join("must-not-be-created");
+    Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("pack")
+        .arg(&codex)
+        .arg("--output-parent")
+        .arg(&invalid)
+        .assert()
+        .failure();
+    assert!(!alpha.join("nested").exists());
+}

@@ -1,0 +1,49 @@
+name: Korean transfer builds
+on:
+  push:
+    branches: [ko-project-transfer]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --all-targets --features gui
+      - run: cargo build --locked --release --features gui --bins
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package
+          Copy-Item target/release/codex-migrate-gui.exe "package/Codex Migrate.exe"
+          Copy-Item target/release/codex-migrate.exe package/codex-migrate-cli.exe
+          Copy-Item README.ko-KR.md,LICENSE,assets/fonts/OFL.txt package/
+          & "package/codex-migrate-cli.exe" --version
+          Compress-Archive -Path package/* -DestinationPath Codex-Migrate-1.0.10-KO-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Codex-Migrate-1.0.10-KO-Windows-x64
+          path: Codex-Migrate-1.0.10-KO-Windows-x64.zip
+          if-no-files-found: error
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --all-targets --features gui
+      - run: cargo build --locked --release --features gui --bins
+      - shell: bash
+        run: |
+          bash scripts/package-macos.sh
+          cp target/release/codex-migrate "dist/Codex Migrate.app/Contents/MacOS/"
+          codesign --force --sign - "dist/Codex Migrate.app"
+          codesign --verify --strict "dist/Codex Migrate.app"
+          "dist/Codex Migrate.app/Contents/MacOS/codex-migrate" --version
+          test "$(uname -m)" = arm64
+          ditto -c -k --sequesterRsrc --keepParent "dist/Codex Migrate.app" Codex-Migrate-1.0.10-KO-macOS-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Codex-Migrate-1.0.10-KO-macOS-arm64
+          path: Codex-Migrate-1.0.10-KO-macOS-arm64.zip
+          if-no-files-found: error

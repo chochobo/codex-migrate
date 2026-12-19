@@ -115,10 +115,24 @@ pub fn export_html(
     selected_ids: &std::collections::BTreeSet<String>,
     output_root: Option<&Path>,
 ) -> Result<HtmlExportSummary> {
+    export_html_with_language(
+        codex_home,
+        selected_ids,
+        output_root,
+        crate::settings::LanguagePreference::English,
+    )
+}
+
+pub fn export_html_with_language(
+    codex_home: Option<&Path>,
+    selected_ids: &std::collections::BTreeSet<String>,
+    output_root: Option<&Path>,
+    language: crate::settings::LanguagePreference,
+) -> Result<HtmlExportSummary> {
     let environment = discovery::discover(codex_home)?;
     let threads =
         scanner::scan_codex_home(&environment.codex_home, environment.state_db.as_deref())?;
-    html_export::export_threads(&threads, selected_ids, output_root)
+    html_export::export_threads_with_language(&threads, selected_ids, output_root, language)
 }
 
 pub fn export_directory(

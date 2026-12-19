@@ -1,5 +1,5 @@
 //! A local, versioned bundle of explicitly selected directories and original rollouts.
-use crate::{discovery, model::ImportOptions, operations, path_mapper, scanner};
+use crate::{model::ImportOptions, operations, path_mapper, scanner};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,6 +35,12 @@ struct Manifest {
     entries: Vec<Entry>,
     omissions: Vec<String>,
     session_count: usize,
+}
+
+#[derive(Debug)]
+pub struct ProjectSuggestions {
+    pub folders: Vec<PathBuf>,
+    pub unmatched_sessions: usize,
 }
 
 #[derive(Serialize)]
@@ -245,12 +251,209 @@ fn display_path(path: &Path) -> Result<String> {
     Ok(text.to_string())
 }
 
+fn safe_project(folder: &Path, source: &Path, home: Option<&Path>) -> bool {
+    let system_trees = [
+        "/System",
+        "/Library",
+        "/usr",
+        "/etc",
+        "/opt",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/private/etc",
+        "/private/var/db",
+        "/Applications",
+    ];
+    let broad = [
+        "/",
+        "/Users",
+        "/home",
+        "/Volumes",
+        "/tmp",
+        "/var",
+        "/private",
+        "/private/var",
+        "/workspace",
+    ];
+    let portable = display_path(folder)
+        .map(|p| path_mapper::normalize(&p))
+        .unwrap_or_default();
+    !portable.is_empty()
+        && !broad.contains(&portable.as_str())
+        && !system_trees
+            .iter()
+            .any(|root| project_path_key(&portable, root))
+        && !portable.split('/').any(special_project_component)
+        && folder.is_dir()
+        && folder.parent().is_some()
+        && Some(folder) != home
+        && !source.starts_with(folder)
+        && !folder.starts_with(source)
+}
+
+fn special_project_component(component: &str) -> bool {
+    let name = component.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".codex"
+            | ".ssh"
+            | ".aws"
+            | ".azure"
+            | ".kube"
+            | ".gnupg"
+            | "windows"
+            | "programdata"
+            | "program files"
+            | "program files (x86)"
+    )
+}
+
+fn broad_auto_project(folder: &Path, home: Option<&Path>) -> bool {
+    let shallow = folder.components().count() <= 2;
+    let name = |path: &Path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    };
+    shallow
+        || (folder.parent() == home
+            && matches!(
+                name(folder).as_str(),
+                "desktop"
+                    | "documents"
+                    | "downloads"
+                    | "pictures"
+                    | "movies"
+                    | "music"
+                    | "library"
+                    | "projects"
+                    | "dev"
+                    | "source"
+                    | "repos"
+            ))
+}
+
+fn project_for_cwd(cwd: &str, source: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let path = PathBuf::from(cwd);
+    if !path.is_absolute() || !path.is_dir() {
+        return None;
+    }
+    let actual = path.canonicalize().ok()?;
+    if !safe_project(&actual, source, home) || broad_auto_project(&actual, home) {
+        return None;
+    }
+    // Prefer the nearest repository boundary; never ascend to a home or system folder.
+    for candidate in path.ancestors() {
+        let resolved = candidate.canonicalize().ok()?;
+        if !safe_project(&resolved, source, home) || broad_auto_project(&resolved, home) {
+            break;
+        }
+        if candidate.join(".git").exists()
+            || [
+                "Cargo.toml",
+                "package.json",
+                "pyproject.toml",
+                "go.mod",
+                "pom.xml",
+                "Gemfile",
+                "composer.json",
+                "Package.swift",
+                "build.gradle",
+                "CMakeLists.txt",
+            ]
+            .into_iter()
+            .any(|marker| candidate.join(marker).is_file())
+        {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    Some(path)
+}
+
+pub fn suggest_projects(codex: &Path) -> Result<ProjectSuggestions> {
+    let source = operations::resolve_codex_root(codex)?.canonicalize()?;
+    let home = dirs::home_dir().and_then(|p| p.canonicalize().ok());
+    let (rollouts, omitted) = scanner::transfer_inventory(&source)?;
+    let mut unmatched_sessions = omitted.len();
+    let mut cache = BTreeMap::new();
+    let mut unique = BTreeMap::new();
+    for rollout in rollouts {
+        if let Some(project) = cache
+            .entry(rollout.cwd.clone())
+            .or_insert_with(|| project_for_cwd(&rollout.cwd, &source, home.as_deref()))
+        {
+            let resolved = project.canonicalize()?;
+            unique.entry(resolved).or_insert_with(|| project.clone());
+        } else {
+            unmatched_sessions += 1;
+        }
+    }
+    let mut folders = Vec::new();
+    let mut kept = Vec::<PathBuf>::new();
+    for (actual, display) in unique {
+        if !kept.iter().any(|root| actual.starts_with(root)) {
+            folders.push(display);
+            kept.push(actual);
+        }
+    }
+    Ok(ProjectSuggestions {
+        folders,
+        unmatched_sessions,
+    })
+}
+
+fn prospective_dir(path: &Path) -> Result<PathBuf> {
+    // Resolve the closest existing ancestor without creating anything yet.
+    let mut ancestor = std::path::absolute(path)?;
+    ensure!(
+        !ancestor
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)),
+        "Invalid destination folder"
+    );
+    let mut missing = Vec::new();
+    while !ancestor
+        .try_exists()
+        .with_context(|| format!("Check folder {}", ancestor.display()))?
+    {
+        let name = ancestor
+            .file_name()
+            .ok_or_else(|| anyhow!("Invalid destination folder"))?;
+        missing.push(name.to_owned());
+        ensure!(ancestor.pop(), "Invalid destination folder");
+    }
+    ensure!(
+        ancestor.is_dir(),
+        "Destination is not a folder: {}",
+        ancestor.display()
+    );
+    let mut resolved = ancestor.canonicalize()?;
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
+}
+
 pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<BundleInfo> {
-    ensure!(!folders.is_empty(), "Choose at least one project folder");
-    let source = operations::resolve_codex_root(codex)?;
-    discovery::ensure_codex_stopped(&source)?;
-    let source = source.canonicalize()?;
-    let parent = parent.canonicalize()?;
+    let source = operations::resolve_codex_root(codex)?.canonicalize()?;
+    let suggested;
+    let folders = if folders.is_empty() {
+        suggested = suggest_projects(&source)?.folders;
+        suggested.as_slice()
+    } else {
+        folders
+    };
+    ensure!(
+        !folders.is_empty(),
+        "No project folders found; choose at least one folder"
+    );
+    let parent = prospective_dir(parent)?;
+    ensure!(
+        !parent.starts_with(&source),
+        "Choose a destination outside the Codex folder"
+    );
     let mut roots = Vec::new();
     let mut names = BTreeSet::new();
     let home = dirs::home_dir().and_then(|p| p.canonicalize().ok());
@@ -258,12 +461,7 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
         let selected = path_mapper::normalize(&display_path(&std::path::absolute(folder)?)?);
         let folder = folder.canonicalize()?;
         ensure!(
-            folder.is_dir()
-                && folder.parent().is_some()
-                && Some(&folder) != home.as_ref()
-                && !source.starts_with(&folder)
-                && !folder.starts_with(&source)
-                && !parent.starts_with(&folder),
+            safe_project(&folder, &source, home.as_deref()) && !parent.starts_with(&folder),
             "Choose a specific project folder and put the bundle outside it: {}",
             folder.display()
         );
@@ -280,14 +478,24 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
             .and_then(|s| s.to_str())
             .context("Project name is not Unicode")?;
         checked_path(name)?;
-        ensure!(
-            names.insert(name.to_lowercase()),
-            "Two projects have the same folder name: {name}"
-        );
+        let mut unique = name.to_owned();
+        let mut suffix = 2;
+        while !names.insert(unique.to_lowercase()) {
+            unique = format!("{name} ({suffix})");
+            suffix += 1;
+        }
         let original = path_mapper::normalize(&display_path(&folder)?);
         let alternate = (selected != original).then_some(selected);
-        roots.push((folder.clone(), original, name.to_owned(), alternate));
+        roots.push((folder, original, unique, alternate));
     }
+    fs::create_dir_all(&parent)
+        .with_context(|| format!("Create destination {}", parent.display()))?;
+    let parent = parent.canonicalize()?;
+    ensure!(
+        !parent.starts_with(&source)
+            && !roots.iter().any(|(root, _, _, _)| parent.starts_with(root)),
+        "Choose a destination outside the Codex and project folders"
+    );
     let stage = tempfile::Builder::new()
         .prefix("Codex-Transfer-")
         .tempdir_in(parent)?;
@@ -298,6 +506,7 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
         omissions: vec![],
         session_count: 0,
     };
+    let mut packed_paths = BTreeSet::new();
     for (folder, original, name, alternate) in &roots {
         manifest.projects.push(Project {
             name: name.clone(),
@@ -323,6 +532,10 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
                 continue;
             }
             let target = stage.path().join(checked_path(&rel)?);
+            ensure!(
+                packed_paths.insert(rel.to_lowercase()),
+                "Duplicate bundle path: {rel}"
+            );
             let exec = executable(&metadata);
             let sha256 = if metadata.is_dir() {
                 fs::create_dir_all(&target)?;
@@ -337,10 +550,22 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
             });
         }
     }
-    let state = discovery::find_state_db(&source)?;
+    let (rollouts, unclassified) = scanner::transfer_inventory(&source)?;
+    let omitted_rollout = |path: &Path| {
+        format!(
+            "Sessions/{}",
+            path.strip_prefix(&source)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        )
+    };
+    manifest
+        .omissions
+        .extend(unclassified.iter().map(|p| omitted_rollout(p)));
     let mut ids = BTreeSet::new();
-    for thread in scanner::scan_codex_home(&source, state.as_deref())? {
-        let cwd = path_mapper::normalize(&thread.record.cwd);
+    for rollout in rollouts {
+        let cwd = path_mapper::normalize(&rollout.cwd);
         if !roots.iter().any(|(_, root, _, alternate)| {
             project_path_key(&cwd, root)
                 || alternate
@@ -349,11 +574,17 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
         }) {
             continue;
         }
-        ensure!(
-            uuid::Uuid::parse_str(&thread.record.id).is_ok(),
-            "Unsupported session ID"
-        );
-        ensure!(ids.insert(thread.record.id), "Duplicate source session ID");
+        let thread = match scanner::scan_transfer_rollout(&source, &rollout) {
+            Ok(thread) if uuid::Uuid::parse_str(&thread.record.id).is_ok() => thread,
+            _ => {
+                manifest.omissions.push(omitted_rollout(&rollout.path));
+                continue;
+            }
+        };
+        if !ids.insert(thread.record.id) {
+            manifest.omissions.push(omitted_rollout(&rollout.path));
+            continue;
+        }
         let relative = format!("Sessions/{}", thread.record.archive_path);
         let dest = stage.path().join(checked_path(&relative)?);
         make_file(&dest)?.write_all(&thread.content)?;
@@ -382,7 +613,7 @@ pub fn restore(
     import_sessions: bool,
 ) -> Result<RestoreInfo> {
     let bundle = bundle.canonicalize()?;
-    let parent = parent.canonicalize()?;
+    let parent = prospective_dir(parent)?;
     ensure!(!parent.starts_with(&bundle), "Restore outside the bundle");
     let raw = no_links(&bundle, &checked_path(MANIFEST)?)?;
     let meta = fs::symlink_metadata(&raw)?;
@@ -405,6 +636,10 @@ pub fn restore(
             "Duplicate project name"
         );
     }
+    fs::create_dir_all(&parent)
+        .with_context(|| format!("Create destination {}", parent.display()))?;
+    let parent = parent.canonicalize()?;
+    ensure!(!parent.starts_with(&bundle), "Restore outside the bundle");
     let stage = tempfile::Builder::new()
         .prefix("Codex-Restored-")
         .tempdir_in(parent)?;

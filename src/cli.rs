@@ -43,7 +43,7 @@ struct ExportArgs {
 #[derive(Debug, Args)]
 struct PackArgs {
     source: PathBuf,
-    #[arg(long = "project", required = true)]
+    #[arg(long = "project")]
     projects: Vec<PathBuf>,
     #[arg(long)]
     output_parent: PathBuf,

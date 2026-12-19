@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+use codex_migrate::gui_locale;
 use codex_migrate::model::{
     DiagnosticReport, ImportOptions, ImportPlan, MergeAction, SourceCatalog, SourceProject,
     SourceSession,
@@ -171,6 +172,10 @@ enum TaskEvent {
 }
 
 enum TaskResult {
+    TransferSuggest(
+        String,
+        Result<codex_migrate::portable::ProjectSuggestions, String>,
+    ),
     TransferExport(Result<codex_migrate::portable::BundleInfo, String>),
     TransferRestore(Result<codex_migrate::portable::RestoreInfo, String>),
     Scan(Result<SourceCatalog, String>),
@@ -199,6 +204,8 @@ struct MigrationApp {
     transfer_bundle: String,
     transfer_parent: String,
     transfer_projects: Vec<PathBuf>,
+    transfer_scanned_source: Option<String>,
+    transfer_unmatched: usize,
     transfer_sessions: bool,
     catalog: Option<SourceCatalog>,
     projects: Vec<UiProject>,
@@ -252,6 +259,8 @@ impl MigrationApp {
                 .to_string_lossy()
                 .into_owned(),
             transfer_projects: Vec::new(),
+            transfer_scanned_source: None,
+            transfer_unmatched: 0,
             transfer_sessions: true,
             step: ImportStep::Choose,
             source_folder: String::new(),
@@ -315,6 +324,32 @@ impl MigrationApp {
         std::thread::spawn(move || task(sender));
     }
 
+    fn find_transfer_projects(&mut self) {
+        if self.busy || transfer_path_text(&self.export_source).is_empty() {
+            return;
+        }
+        let source = transfer_path_text(&self.export_source).to_owned();
+        if self.transfer_scanned_source.as_deref() != Some(source.as_str()) {
+            self.transfer_projects.clear();
+            self.transfer_unmatched = 0;
+        }
+        self.transfer_scanned_source = Some(source.clone());
+        self.start_task(move |sender| {
+            let result = codex_migrate::portable::suggest_projects(&PathBuf::from(&source))
+                .map_err(display_error);
+            let _ = sender.send(TaskEvent::Complete(Box::new(TaskResult::TransferSuggest(
+                source, result,
+            ))));
+        });
+        self.status = tr(
+            self.language(),
+            "正在查找项目文件夹…",
+            "Finding project folders…",
+            "세션에서 프로젝트 폴더를 찾는 중…",
+        )
+        .to_owned();
+    }
+
     fn poll_tasks(&mut self, context: &egui::Context) {
         let mut events = Vec::new();
         if let Some(receiver) = &self.receiver {
@@ -325,8 +360,8 @@ impl MigrationApp {
         for event in events {
             match event {
                 TaskEvent::Progress(message) => {
-                    self.status = message.clone();
-                    self.logs.push(message);
+                    self.status = gui_locale::progress(self.language(), &message);
+                    self.logs.push(self.status.clone());
                 }
                 TaskEvent::Complete(result) => {
                     self.busy = false;
@@ -343,6 +378,32 @@ impl MigrationApp {
     fn apply_result(&mut self, result: TaskResult) {
         let lang = self.language();
         match result {
+            TaskResult::TransferSuggest(source, result) => {
+                if source != transfer_path_text(&self.export_source) {
+                    return;
+                }
+                match result {
+                    Ok(suggestions) => {
+                        self.transfer_projects = suggestions.folders;
+                        self.transfer_unmatched = suggestions.unmatched_sessions;
+                        self.status = if self.transfer_projects.is_empty() {
+                            tr(lang, "未找到本地项目文件夹", "No local project folders found", "이 컴퓨터에서 프로젝트 폴더를 찾지 못했습니다. 필요한 폴더를 직접 추가하세요.").to_owned()
+                        } else {
+                            format!(
+                                "{}: {}",
+                                tr(
+                                    lang,
+                                    "找到的项目文件夹",
+                                    "Project folders found",
+                                    "찾은 프로젝트 폴더"
+                                ),
+                                self.transfer_projects.len()
+                            )
+                        };
+                    }
+                    Err(error) => self.fail(error),
+                }
+            }
             TaskResult::TransferExport(result) => match result {
                 Ok(info) => self.transfer_complete(info, None, None, false),
                 Err(error) => self.fail(error),
@@ -370,7 +431,7 @@ impl MigrationApp {
                     )
                     .unwrap_or_default();
                     self.status = format!(
-                        "{} {} {}、{} {}",
+                        "{}: {} {} · {} {}",
                         tr(lang, "已读取", "Loaded", "불러옴"),
                         self.projects.len(),
                         tr(lang, "个项目", "projects", "개 프로젝트"),
@@ -397,11 +458,12 @@ impl MigrationApp {
                     )
                     .unwrap_or_default();
                     self.status = format!(
-                        "{} {}，{} {}",
+                        "{}: {} {} · {} {}",
                         tr(lang, "已读取", "Loaded", "불러옴"),
                         self.repair_projects.len(),
                         tr(lang, "个项目", "projects", "개 프로젝트"),
-                        catalog.thread_count
+                        catalog.thread_count,
+                        tr(lang, "个会话", "sessions", "개 세션")
                     );
                 }
                 Err(error) => self.fail(error),
@@ -674,7 +736,7 @@ impl MigrationApp {
     fn fail(&mut self, error: String) {
         self.status = tr(self.language(), "操作失败", "Operation failed", "작업 실패").to_owned();
         self.logs.push(error.clone());
-        self.error = Some(error);
+        self.error = Some(gui_locale::error_summary(self.language(), &error));
     }
 
     fn scan(&mut self) {
@@ -730,9 +792,15 @@ impl MigrationApp {
         let target = optional_path(&self.target_folder);
         let selected = selected_ids(&self.html_projects);
         let output = optional_path(&self.html_export_folder);
+        let language = self.language();
         self.start_task(move |sender| {
-            let result = operations::export_html(target.as_deref(), &selected, output.as_deref())
-                .map_err(display_error);
+            let result = operations::export_html_with_language(
+                target.as_deref(),
+                &selected,
+                output.as_deref(),
+                language,
+            )
+            .map_err(display_error);
             let _ = sender.send(TaskEvent::Complete(Box::new(TaskResult::HtmlExport(
                 result,
             ))));
@@ -1027,7 +1095,7 @@ impl MigrationApp {
                             RichText::new(format!(
                                 "v{} · {}",
                                 env!("CARGO_PKG_VERSION"),
-                                tr(lang, "V1 开发版", "V1", "V1")
+                                tr(lang, "开发版", "Development build", "개발판")
                             ))
                             .small()
                             .color(MUTED),
@@ -1043,7 +1111,7 @@ impl MigrationApp {
             .frame(
                 egui::Frame::new()
                     .fill(SURFACE)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .stroke(Stroke::new(1.0_f32, BORDER))
                     .inner_margin(Margin::symmetric(24, 13)),
             )
             .show(context, |ui| {
@@ -1161,6 +1229,9 @@ impl MigrationApp {
                 "이관 폴더 생성 완료",
             )
         };
+        if let Some(error) = &session_error {
+            self.logs.push(error.clone());
+        }
         let detail = format!(
             "{}\n{}: {} · {}: {} · {}: {}{}{}",
             info.folder.display(),
@@ -1177,7 +1248,7 @@ impl MigrationApp {
                 ))
                 .unwrap_or_default(),
             session_error
-                .map(|error| format!("\n{error}"))
+                .map(|error| format!("\n{}", gui_locale::error_summary(lang, &error)))
                 .unwrap_or_default(),
         );
         self.status = message.to_owned();
@@ -1221,19 +1292,58 @@ impl MigrationApp {
             });
             ui.add_space(12.0);
             if self.transfer_export {
-                folder_row(
+                let editing_source = folder_row(
                     ui,
+                    lang,
                     tr(lang, "来源 Codex", "Source Codex folder", "원본 Codex 폴더"),
                     &mut self.export_source,
                     tr(lang, "选择", "Browse", "찾아보기"),
                 );
+                let source_text = transfer_path_text(&self.export_source);
+                let scan_due = self.transfer_scanned_source.as_deref() != Some(source_text);
+                if scan_due && !self.busy && !source_text.is_empty() && !editing_source {
+                    self.find_transfer_projects();
+                }
+                ui.label(tr(lang,
+                    "自动从会话查找项目文件夹。打包前可检查、删除或添加。",
+                    "Project folders are found from local sessions. Review, remove or add folders before creating the bundle.",
+                    "로컬 세션에서 프로젝트 폴더를 자동으로 찾습니다. 이관 전에 목록에서 빼거나 직접 추가할 수 있습니다."));
+                if self.transfer_unmatched > 0 {
+                    ui.label(format!(
+                        "{}: {}",
+                        tr(
+                            lang,
+                            "无法匹配本地文件夹的会话",
+                            "Sessions with no matching local folder",
+                            "연결할 로컬 폴더를 확인하지 못한 세션"
+                        ),
+                        self.transfer_unmatched
+                    ));
+                }
                 if ui
-                    .button(tr(
-                        lang,
-                        "添加项目文件夹",
-                        "Add project folders",
-                        "프로젝트 폴더 추가",
-                    ))
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(tr(
+                            lang,
+                            "重新查找项目",
+                            "Find project folders again",
+                            "프로젝트 폴더 다시 찾기",
+                        )),
+                    )
+                    .clicked()
+                {
+                    self.find_transfer_projects();
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(tr(
+                            lang,
+                            "添加项目文件夹",
+                            "Add project folders",
+                            "프로젝트 폴더 추가",
+                        )),
+                    )
                     .clicked()
                 {
                     if let Some(paths) = rfd::FileDialog::new().pick_folders() {
@@ -1247,7 +1357,10 @@ impl MigrationApp {
                 let mut remove = None;
                 for (index, path) in self.transfer_projects.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        if ui.small_button("×").clicked() {
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("×").small())
+                            .clicked()
+                        {
                             remove = Some(index);
                         }
                         ui.label(path.display().to_string());
@@ -1258,12 +1371,13 @@ impl MigrationApp {
                 }
                 folder_row(
                     ui,
+                    lang,
                     tr(lang, "保存到", "Save bundle in", "이관 폴더 저장 위치"),
                     &mut self.export_parent,
                     tr(lang, "选择", "Browse", "찾아보기"),
                 );
-                ui.label(tr(lang, "请先关闭 Codex。备份含私密内容，请勿公开。", "Quit Codex first. Bundles may contain private data; keep them private.",
-                    "Codex를 먼저 종료하세요. 프로젝트 안 민감정보까지 모두 걸러내지는 못하므로 이관 폴더를 공개하지 마세요."));
+                ui.label(tr(lang, "打包只读取原始文件。为避免正在写入的会话不完整，请先保存工作。请勿公开迁移包。", "Packing does not modify original files. Save active work first, and keep the bundle private.",
+                    "이관 폴더를 만들 때 원본은 수정하지 않습니다. 진행 중인 작업은 먼저 저장하고, 만든 이관 폴더는 공개하지 마세요."));
                 if primary_action(
                     ui,
                     tr(
@@ -1273,14 +1387,15 @@ impl MigrationApp {
                         "이관 폴더 만들기",
                     ),
                     !self.busy
-                        && !self.export_source.trim().is_empty()
-                        && !self.export_parent.trim().is_empty()
+                        && !transfer_path_text(&self.export_source).is_empty()
+                        && !transfer_path_text(&self.export_parent).is_empty()
+                        && !scan_due
                         && !self.transfer_projects.is_empty(),
                 )
                 .clicked()
                 {
-                    let source = PathBuf::from(self.export_source.trim());
-                    let parent = PathBuf::from(self.export_parent.trim());
+                    let source = PathBuf::from(transfer_path_text(&self.export_source));
+                    let parent = PathBuf::from(transfer_path_text(&self.export_parent));
                     let projects = self.transfer_projects.clone();
                     self.start_task(move |sender| {
                         let result = codex_migrate::portable::export(&source, &projects, &parent)
@@ -1293,12 +1408,14 @@ impl MigrationApp {
             } else {
                 folder_row(
                     ui,
+                    lang,
                     tr(lang, "迁移包", "Transfer folder", "이관 폴더"),
                     &mut self.transfer_bundle,
                     tr(lang, "选择", "Browse", "찾아보기"),
                 );
                 folder_row(
                     ui,
+                    lang,
                     tr(lang, "恢复位置", "Restore inside", "복원할 상위 폴더"),
                     &mut self.transfer_parent,
                     tr(lang, "选择", "Browse", "찾아보기"),
@@ -1315,6 +1432,7 @@ impl MigrationApp {
                 if self.transfer_sessions {
                     folder_row(
                         ui,
+                        lang,
                         tr(lang, "本机 Codex", "Local Codex folder", "맥의 Codex 폴더"),
                         &mut self.target_folder,
                         tr(lang, "选择", "Browse", "찾아보기"),
@@ -1330,14 +1448,14 @@ impl MigrationApp {
                     ui,
                     tr(lang, "恢复项目", "Restore projects", "프로젝트 복원"),
                     !self.busy
-                        && !self.transfer_bundle.trim().is_empty()
-                        && !self.transfer_parent.trim().is_empty(),
+                        && !transfer_path_text(&self.transfer_bundle).is_empty()
+                        && !transfer_path_text(&self.transfer_parent).is_empty(),
                 )
                 .clicked()
                 {
-                    let bundle = PathBuf::from(self.transfer_bundle.trim());
-                    let parent = PathBuf::from(self.transfer_parent.trim());
-                    let home = optional_path(&self.target_folder);
+                    let bundle = PathBuf::from(transfer_path_text(&self.transfer_bundle));
+                    let parent = PathBuf::from(transfer_path_text(&self.transfer_parent));
+                    let home = optional_path(transfer_path_text(&self.target_folder));
                     let import = self.transfer_sessions;
                     self.start_task(move |sender| {
                         let result = codex_migrate::portable::restore(
@@ -1389,6 +1507,7 @@ impl MigrationApp {
             ui.add_space(14.0);
             folder_row(
                 ui,
+                lang,
                 tr(
                     lang,
                     "旧设备 Codex 文件夹",
@@ -1401,6 +1520,7 @@ impl MigrationApp {
             ui.add_space(14.0);
             folder_row(
                 ui,
+                lang,
                 tr(
                     lang,
                     "本机 Codex 文件夹",
@@ -1607,7 +1727,7 @@ impl MigrationApp {
         let total = project.sessions.len();
         egui::Frame::new()
             .fill(SURFACE)
-            .stroke(Stroke::new(1.0, BORDER))
+            .stroke(Stroke::new(1.0_f32, BORDER))
             .corner_radius(9.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1758,7 +1878,7 @@ impl MigrationApp {
                                 ui.label(
                                     RichText::new(format!(
                                         "{}  ·  {}",
-                                        format_date(session.source.thread.updated_at),
+                                        format_date(session.source.thread.updated_at, lang),
                                         if session.source.thread.archived {
                                             tr(lang, "已归档", "Archived", "보관됨")
                                         } else {
@@ -1844,7 +1964,7 @@ impl MigrationApp {
                     for (mapped_cwd, threads) in projects {
                         egui::Frame::new()
                             .fill(SURFACE)
-                            .stroke(Stroke::new(1.0, BORDER))
+                            .stroke(Stroke::new(1.0_f32, BORDER))
                             .corner_radius(10.0)
                             .show(ui, |ui| {
                                 egui::Frame::new()
@@ -1911,7 +2031,12 @@ impl MigrationApp {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.add_space(76.0);
                                         ui.label(
-                                            RichText::new(&thread.reason).size(12.0).color(MUTED),
+                                            RichText::new(gui_locale::merge_reason(
+                                                lang,
+                                                &thread.reason,
+                                            ))
+                                            .size(12.0)
+                                            .color(MUTED),
                                         );
                                     });
                                     ui.add_space(7.0);
@@ -1978,6 +2103,7 @@ impl MigrationApp {
         card(ui, |ui| {
             folder_row(
                 ui,
+                lang,
                 tr(
                     lang,
                     "本机 Codex 文件夹",
@@ -1990,6 +2116,7 @@ impl MigrationApp {
             ui.add_space(16.0);
             folder_row(
                 ui,
+                lang,
                 tr(
                     lang,
                     "导出到父目录",
@@ -2058,6 +2185,7 @@ impl MigrationApp {
         card(ui, |ui| {
             folder_row(
                 ui,
+                lang,
                 tr(
                     lang,
                     "本机 Codex 文件夹",
@@ -2245,6 +2373,7 @@ impl MigrationApp {
         card(ui, |ui| {
             folder_row(
                 ui,
+                lang,
                 tr(
                     lang,
                     "本机 Codex 文件夹",
@@ -2272,6 +2401,7 @@ impl MigrationApp {
             ui.add_space(14.0);
             folder_row(
                 ui,
+                lang,
                 tr(
                     lang,
                     "自定义导出位置（留空则导出到各项目/Codex_sessions）",
@@ -2438,7 +2568,7 @@ impl MigrationApp {
                 .changed();
             if changed {
                 if let Err(error) = self.settings.save() {
-                    self.error = Some(error.to_string());
+                    self.fail(error.to_string());
                 } else {
                     self.status = tr(
                         self.language(),
@@ -2472,6 +2602,7 @@ impl MigrationApp {
         card(ui, |ui| {
             folder_row(
                 ui,
+                lang,
                 tr(
                     lang,
                     "本机 Codex 文件夹",
@@ -2996,7 +3127,7 @@ fn project_has_path_problem(project: &UiProject) -> bool {
 fn repair_project_row(ui: &mut egui::Ui, project: &mut UiProject, lang: LanguagePreference) {
     egui::Frame::new()
         .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(9.0)
         .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
@@ -3050,7 +3181,7 @@ fn repair_project_row(ui: &mut egui::Ui, project: &mut UiProject, lang: Language
 fn session_selection_card(ui: &mut egui::Ui, project: &mut UiProject, lang: LanguagePreference) {
     egui::Frame::new()
         .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(9.0)
         .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
@@ -3207,14 +3338,14 @@ fn line(ui: &mut egui::Ui, active: bool) {
             painter.clip_rect().left_center(),
             painter.clip_rect().right_center(),
         ],
-        Stroke::new(1.0, if active { ACCENT } else { BORDER }),
+        Stroke::new(1.0_f32, if active { ACCENT } else { BORDER }),
     );
 }
 
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(10.0)
         .inner_margin(20.0)
         .show(ui, |ui| {
@@ -3223,22 +3354,38 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-fn folder_row(ui: &mut egui::Ui, label: &str, value: &mut String, button: &str) {
+fn folder_row(
+    ui: &mut egui::Ui,
+    lang: LanguagePreference,
+    label: &str,
+    value: &mut String,
+    button: &str,
+) -> bool {
     ui.label(RichText::new(label).size(14.0).strong().color(TEXT));
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 154.0).max(260.0);
-        ui.add(
+        let input = ui.add(
             egui::TextEdit::singleline(value)
                 .desired_width(width)
-                .hint_text("Path / 路径"),
+                .hint_text(tr(lang, "文件夹路径", "Folder path", "폴더 경로")),
         );
         if icon_text_button(ui, LineIcon::Folder, button).clicked() {
-            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            if let Some(path) = rfd::FileDialog::new().set_title(label).pick_folder() {
                 *value = path.to_string_lossy().into_owned();
             }
         }
-    });
+        input.has_focus()
+    })
+    .inner
+}
+
+fn transfer_path_text(value: &str) -> &str {
+    let value = value.trim();
+    value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value)
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, active: bool) {
@@ -3383,7 +3530,7 @@ fn secondary_button(ui: &mut egui::Ui, icon: Option<LineIcon>, label: &str) -> e
         rect,
         7.0,
         fill,
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0_f32, BORDER),
         StrokeKind::Inside,
     );
     let mut text_x = rect.center().x - galley.size().x / 2.0;
@@ -3529,7 +3676,7 @@ fn paint_line_icon(painter: &egui::Painter, rect: Rect, icon: LineIcon, color: C
 fn sticky_action_bar(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(10.0)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
@@ -3589,7 +3736,7 @@ fn filled_action(
 fn summary_metric(ui: &mut egui::Ui, label: &str, value: usize) {
     egui::Frame::new()
         .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(9.0)
         .inner_margin(Margin::symmetric(18, 12))
         .show(ui, |ui| {
@@ -3623,7 +3770,7 @@ fn confirmation(
         .frame(
             egui::Frame::new()
                 .fill(SURFACE)
-                .stroke(Stroke::new(1.0, BORDER))
+                .stroke(Stroke::new(1.0_f32, BORDER))
                 .corner_radius(14.0)
                 .inner_margin(Margin::symmetric(24, 22)),
         )
@@ -3727,7 +3874,7 @@ fn import_success_modal(
         .frame(
             egui::Frame::new()
                 .fill(SURFACE)
-                .stroke(Stroke::new(1.0, BORDER))
+                .stroke(Stroke::new(1.0_f32, BORDER))
                 .corner_radius(14.0)
                 .inner_margin(Margin::symmetric(24, 22)),
         )
@@ -3835,7 +3982,7 @@ fn completion_notice_modal(
         .frame(
             egui::Frame::new()
                 .fill(SURFACE)
-                .stroke(Stroke::new(1.0, BORDER))
+                .stroke(Stroke::new(1.0_f32, BORDER))
                 .corner_radius(14.0)
                 .inner_margin(Margin::symmetric(24, 22)),
         )
@@ -3945,10 +4092,10 @@ fn action_color(action: &MergeAction) -> Color32 {
     }
 }
 
-fn format_date(timestamp: i64) -> String {
+fn format_date(timestamp: i64, lang: LanguagePreference) -> String {
     chrono::DateTime::from_timestamp(timestamp, 0)
         .map(|value| value.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "Unknown / 日期未知".to_owned())
+        .unwrap_or_else(|| tr(lang, "日期未知", "Unknown date", "날짜를 알 수 없음").to_owned())
 }
 
 fn optional_path(value: &str) -> Option<PathBuf> {
@@ -3960,7 +4107,7 @@ fn short_id(value: &str) -> &str {
 }
 
 fn display_error(error: impl std::fmt::Display) -> String {
-    error.to_string()
+    format!("{error:#}")
 }
 
 fn configure_style(context: &egui::Context) {

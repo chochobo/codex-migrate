@@ -6,8 +6,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 #[derive(Debug, Default)]
@@ -47,6 +47,97 @@ pub fn scan_codex_home(home: &Path, state_db: Option<&Path>) -> Result<Vec<Scann
             .then_with(|| left.record.id.cmp(&right.record.id))
     });
     Ok(result)
+}
+
+/// Transfer discovery reads only a bounded prefix per rollout, not the conversation body.
+pub(crate) struct TransferRollout {
+    pub path: PathBuf,
+    pub archived: bool,
+    pub cwd: String,
+}
+
+pub(crate) fn transfer_inventory(home: &Path) -> Result<(Vec<TransferRollout>, Vec<PathBuf>)> {
+    let db_cwds = crate::discovery::find_state_db(home)
+        .ok()
+        .flatten()
+        .and_then(|db| {
+            let connection = sqlite_adapter::open_readable(&db).ok()?;
+            let mut query = connection.prepare("SELECT id, cwd FROM threads").ok()?;
+            let rows = query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .ok()?;
+            Some(rows.filter_map(|row| row.ok()).collect::<HashMap<_, _>>())
+        })
+        .unwrap_or_default();
+    let mut rollouts = Vec::new();
+    let mut omissions = Vec::new();
+    for (name, archived) in [("sessions", false), ("archived_sessions", true)] {
+        let root = home.join(name);
+        if !root.try_exists()? {
+            continue;
+        }
+        for entry in WalkDir::new(&root).follow_links(false).sort_by_file_name() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    omissions.push(error.path().unwrap_or(&root).to_owned());
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file()
+                || entry.path().extension().and_then(|v| v.to_str()) != Some("jsonl")
+            {
+                continue;
+            }
+            let path = entry.into_path();
+            let cwd = read_transfer_cwd(&path)
+                .ok()
+                .flatten()
+                .or_else(|| id_from_filename(&path).and_then(|id| db_cwds.get(&id).cloned()));
+            if let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) {
+                rollouts.push(TransferRollout {
+                    path,
+                    archived,
+                    cwd,
+                });
+            } else {
+                omissions.push(path);
+            }
+        }
+    }
+    Ok((rollouts, omissions))
+}
+
+fn read_transfer_cwd(path: &Path) -> Result<Option<String>> {
+    // Session metadata is normally the first line; bound I/O for old or damaged files.
+    let mut reader = BufReader::new(fs::File::open(path)?.take(4 * 1024 * 1024));
+    let mut line = Vec::new();
+    for _ in 0..32 {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+            if value["type"].as_str() == Some("session_meta") {
+                return Ok(value["payload"]["cwd"].as_str().map(str::to_owned));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn scan_transfer_rollout(
+    home: &Path,
+    rollout: &TransferRollout,
+) -> Result<ScannedThread> {
+    let root = home.join(if rollout.archived {
+        "archived_sessions"
+    } else {
+        "sessions"
+    });
+    scan_rollout(&rollout.path, &root, rollout.archived, &HashMap::new())
 }
 
 fn scan_directory(
