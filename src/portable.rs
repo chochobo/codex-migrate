@@ -23,6 +23,8 @@ struct Entry {
 #[derive(Serialize, Deserialize)]
 struct Project {
     original: String,
+    #[serde(default)]
+    alternate_original: Option<String>,
     name: String,
 }
 
@@ -253,6 +255,7 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
     let mut names = BTreeSet::new();
     let home = dirs::home_dir().and_then(|p| p.canonicalize().ok());
     for folder in folders {
+        let selected = path_mapper::normalize(&display_path(&std::path::absolute(folder)?)?);
         let folder = folder.canonicalize()?;
         ensure!(
             folder.is_dir()
@@ -266,7 +269,7 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
         );
         ensure!(
             !roots.iter().any(
-                |(p, _, _): &(PathBuf, String, String)| folder.starts_with(p)
+                |(p, _, _, _): &(PathBuf, String, String, Option<String>)| folder.starts_with(p)
                     || p.starts_with(&folder)
             ),
             "Project folders overlap: {}",
@@ -282,7 +285,8 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
             "Two projects have the same folder name: {name}"
         );
         let original = path_mapper::normalize(&display_path(&folder)?);
-        roots.push((folder.clone(), original, name.to_owned()));
+        let alternate = (selected != original).then_some(selected);
+        roots.push((folder.clone(), original, name.to_owned(), alternate));
     }
     let stage = tempfile::Builder::new()
         .prefix("Codex-Transfer-")
@@ -294,10 +298,11 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
         omissions: vec![],
         session_count: 0,
     };
-    for (folder, original, name) in &roots {
+    for (folder, original, name, alternate) in &roots {
         manifest.projects.push(Project {
             name: name.clone(),
             original: original.clone(),
+            alternate_original: alternate.clone(),
         });
         let mut walk = WalkDir::new(folder).follow_links(false).into_iter();
         while let Some(entry) = walk.next() {
@@ -336,10 +341,12 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
     let mut ids = BTreeSet::new();
     for thread in scanner::scan_codex_home(&source, state.as_deref())? {
         let cwd = path_mapper::normalize(&thread.record.cwd);
-        if !roots
-            .iter()
-            .any(|(_, root, _)| project_path_key(&cwd, root))
-        {
+        if !roots.iter().any(|(_, root, _, alternate)| {
+            project_path_key(&cwd, root)
+                || alternate
+                    .as_ref()
+                    .is_some_and(|alias| project_path_key(&cwd, alias))
+        }) {
             continue;
         }
         ensure!(
@@ -455,10 +462,16 @@ pub fn restore(
         ensure!(
             options
                 .mappings
-                .insert(project.original.clone(), mapped)
+                .insert(project.original.clone(), mapped.clone())
                 .is_none(),
             "Duplicate original project path"
         );
+        if let Some(alias) = &project.alternate_original {
+            ensure!(
+                options.mappings.insert(alias.clone(), mapped).is_none(),
+                "Duplicate original project alias"
+            );
+        }
     }
     make_file(&stage.path().join(MANIFEST))?.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
     let root = publish(stage);
