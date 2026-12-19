@@ -87,6 +87,7 @@ pub fn error_summary(lang: LanguagePreference, message: &str) -> String {
     let summary = match message {
         "Choose at least one project folder" => "프로젝트 폴더를 하나 이상 선택하세요.",
         "Codex is still running. Close the Codex desktop app and all Codex CLI sessions, then retry" => "Codex가 실행 중입니다. Codex 앱과 명령줄에서 실행 중인 Codex를 모두 종료하고 다시 시도하세요.",
+        "Select at least one project to restore" => "복원할 프로젝트를 하나 이상 선택하세요.",
         "Restore outside the bundle" => "이관 폴더 바깥에 있는 위치를 선택해 복원하세요.",
         "Missing bundle manifest" => "이관 목록 파일이 없습니다. 이관 폴더 자체를 선택했는지 확인하세요.",
         "Unsupported bundle" => "지원하지 않는 형식의 이관 폴더입니다.",

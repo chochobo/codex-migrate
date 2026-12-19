@@ -20,11 +20,11 @@ jobs:
           Copy-Item target/release/codex-migrate.exe package/codex-migrate-cli.exe
           Copy-Item README.ko-KR.md,LICENSE,assets/fonts/OFL.txt package/
           & "package/codex-migrate-cli.exe" --version
-          Compress-Archive -Path package/* -DestinationPath Codex-Migrate-1.0.10-KO-Windows-x64.zip
+          Compress-Archive -Path package/* -DestinationPath Codex-Migrate-1.0.11-KO-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: Codex-Migrate-1.0.10-KO-Windows-x64
-          path: Codex-Migrate-1.0.10-KO-Windows-x64.zip
+          name: Codex-Migrate-1.0.11-KO-Windows-x64
+          path: Codex-Migrate-1.0.11-KO-Windows-x64.zip
           if-no-files-found: error
   macos:
     runs-on: macos-15
@@ -41,9 +41,9 @@ jobs:
           codesign --verify --strict "dist/Codex Migrate.app"
           "dist/Codex Migrate.app/Contents/MacOS/codex-migrate" --version
           test "$(uname -m)" = arm64
-          ditto -c -k --sequesterRsrc --keepParent "dist/Codex Migrate.app" Codex-Migrate-1.0.10-KO-macOS-arm64.zip
+          ditto -c -k --sequesterRsrc --keepParent "dist/Codex Migrate.app" Codex-Migrate-1.0.11-KO-macOS-arm64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: Codex-Migrate-1.0.10-KO-macOS-arm64
-          path: Codex-Migrate-1.0.10-KO-macOS-arm64.zip
+          name: Codex-Migrate-1.0.11-KO-macOS-arm64
+          path: Codex-Migrate-1.0.11-KO-macOS-arm64.zip
           if-no-files-found: error

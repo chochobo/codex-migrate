@@ -11,6 +11,10 @@ The project uses semantic versioning where practical.
   and other local contents while excluding root-level login credential files.
 - Name exported folders `Codex_backup` so they remain visible on macOS and Linux.
 
+## [1.0.11]
+
+- Restore selected project directories and their sessions from an existing project transfer bundle, in the app or with repeatable CLI selection.
+
 ## [1.0.7] - 2026-06-21
 
 - Use a zero-pixel optical text offset on Windows while retaining the existing macOS/Linux alignment.

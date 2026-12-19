@@ -779,3 +779,113 @@ fn pack_finds_projects_in_local_sessions_and_handles_bad_rollouts_and_duplicate_
         .failure();
     assert!(!alpha.join("nested").exists());
 }
+
+#[test]
+fn project_selection_restores_only_matching_files_and_sessions() {
+    let fixture = TempDir::new().unwrap();
+    let codex = fixture.path().join("source");
+    let target = fixture.path().join("target");
+    let a = fixture.path().join("left").join("보고서");
+    let b = fixture.path().join("right").join("보고서");
+    let output_parent = fixture.path().join("restore");
+    for (path, marker) in [(&a, "left"), (&b, "right")] {
+        fs::create_dir_all(path.join("work")).unwrap();
+        fs::write(path.join("work/result.txt"), marker).unwrap();
+    }
+    let a_id = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+    let b_id = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+    let existing_id = "cccccccc-3333-4333-8333-cccccccccccc";
+    let a_rollout = create_rollout(&codex, a_id, a.join("work").to_str().unwrap(), "left", true);
+    let b_rollout = create_rollout(
+        &codex,
+        b_id,
+        b.join("work").to_str().unwrap(),
+        "right",
+        false,
+    );
+    create_codex_home(&target, existing_id);
+    let packed = codex_migrate::portable::export(&codex, &[a, b], fixture.path()).unwrap();
+    let bundle = packed.folder;
+    assert_eq!(packed.sessions, 2);
+    let listing = Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("list-projects")
+        .arg(&bundle)
+        .assert()
+        .success();
+    let listing: serde_json::Value = serde_json::from_slice(&listing.get_output().stdout).unwrap();
+    assert_eq!(listing[0]["name"], "보고서");
+    assert_eq!(listing[1]["name"], "보고서 (2)");
+    let invalid = std::collections::BTreeSet::new();
+    assert!(codex_migrate::portable::restore_selected(
+        &bundle,
+        &output_parent,
+        None,
+        false,
+        Some(&invalid)
+    )
+    .is_err());
+    assert!(!output_parent.exists());
+    Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("restore")
+        .arg(&bundle)
+        .arg("--output-parent")
+        .arg(&output_parent)
+        .args(["--files-only", "--project", "없는 프로젝트"])
+        .assert()
+        .failure();
+    assert!(!output_parent.exists());
+    let result = Command::cargo_bin("codex-migrate")
+        .unwrap()
+        .arg("restore")
+        .arg(&bundle)
+        .arg("--output-parent")
+        .arg(&output_parent)
+        .arg("--codex-home")
+        .arg(&target)
+        .args(["--project", "보고서"])
+        .assert()
+        .success();
+    let info: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let folder = Path::new(info["folders"]["folder"].as_str().unwrap());
+    assert_eq!(info["folders"]["projects"], 1);
+    assert_eq!(info["folders"]["sessions"], 1);
+    assert_eq!(info["session_import"]["imported"], 1);
+    assert_eq!(
+        fs::read(folder.join("Projects/보고서/work/result.txt")).unwrap(),
+        b"left"
+    );
+    assert!(!folder.join("Projects/보고서 (2)").exists());
+    assert!(folder
+        .join("Sessions")
+        .join(a_rollout.strip_prefix(&codex).unwrap())
+        .exists());
+    assert!(!folder
+        .join("Sessions")
+        .join(b_rollout.strip_prefix(&codex).unwrap())
+        .exists());
+    assert_eq!(
+        codex_migrate::portable::list_projects(folder)
+            .unwrap()
+            .len(),
+        1
+    );
+    let db = Connection::open(target.join("state_5.sqlite")).unwrap();
+    for (id, want) in [(a_id, true), (b_id, false), (existing_id, true)] {
+        let got: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(got, want, "{id}");
+    }
+    assert_eq!(
+        codex_migrate::portable::list_projects(&bundle)
+            .unwrap()
+            .len(),
+        2
+    );
+}

@@ -176,6 +176,10 @@ enum TaskResult {
         String,
         Result<codex_migrate::portable::ProjectSuggestions, String>,
     ),
+    TransferList(
+        String,
+        Result<Vec<codex_migrate::portable::BundleProject>, String>,
+    ),
     TransferExport(Result<codex_migrate::portable::BundleInfo, String>),
     TransferRestore(Result<codex_migrate::portable::RestoreInfo, String>),
     Scan(Result<SourceCatalog, String>),
@@ -202,6 +206,8 @@ struct MigrationApp {
     export_parent: String,
     transfer_export: bool,
     transfer_bundle: String,
+    transfer_list_source: String,
+    transfer_list: Vec<(codex_migrate::portable::BundleProject, bool)>,
     transfer_parent: String,
     transfer_projects: Vec<PathBuf>,
     transfer_scanned_source: Option<String>,
@@ -253,6 +259,8 @@ impl MigrationApp {
             page: Page::Transfer,
             transfer_export: cfg!(windows),
             transfer_bundle: String::new(),
+            transfer_list_source: String::new(),
+            transfer_list: Vec::new(),
             transfer_parent: dirs::document_dir()
                 .or_else(dirs::home_dir)
                 .unwrap_or_else(|| PathBuf::from("."))
@@ -322,6 +330,22 @@ impl MigrationApp {
         self.success = None;
         self.receiver = Some(receiver);
         std::thread::spawn(move || task(sender));
+    }
+
+    fn list_bundle_projects(&mut self) {
+        let source = transfer_path_text(&self.transfer_bundle).to_owned();
+        if self.busy || source.is_empty() {
+            return;
+        }
+        self.transfer_list_source = source.clone();
+        self.transfer_list.clear();
+        self.start_task(move |sender| {
+            let result =
+                codex_migrate::portable::list_projects(Path::new(&source)).map_err(display_error);
+            let _ = sender.send(TaskEvent::Complete(Box::new(TaskResult::TransferList(
+                source, result,
+            ))));
+        });
     }
 
     fn find_transfer_projects(&mut self) {
@@ -400,6 +424,27 @@ impl MigrationApp {
                                 self.transfer_projects.len()
                             )
                         };
+                    }
+                    Err(error) => self.fail(error),
+                }
+            }
+            TaskResult::TransferList(source, result) => {
+                if source != transfer_path_text(&self.transfer_bundle) {
+                    return;
+                }
+                match result {
+                    Ok(projects) => {
+                        self.transfer_list = projects
+                            .into_iter()
+                            .map(|project| (project, true))
+                            .collect();
+                        self.status = tr(
+                            lang,
+                            "请选择要恢复的项目",
+                            "Choose projects to restore",
+                            "복원할 프로젝트를 선택하세요.",
+                        )
+                        .to_owned();
                     }
                     Err(error) => self.fail(error),
                 }
@@ -1413,6 +1458,84 @@ impl MigrationApp {
                     &mut self.transfer_bundle,
                     tr(lang, "选择", "Browse", "찾아보기"),
                 );
+                let source = transfer_path_text(&self.transfer_bundle);
+                if source != self.transfer_list_source
+                    && !source.is_empty()
+                    && Path::new(source)
+                        .join("codex-project-transfer.json")
+                        .is_file()
+                    && !self.busy
+                {
+                    self.list_bundle_projects();
+                }
+                let is_current = !transfer_path_text(&self.transfer_bundle).is_empty()
+                    && self.transfer_list_source == transfer_path_text(&self.transfer_bundle);
+                let mut selected = BTreeSet::new();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(
+                        lang,
+                        "选择恢复项目",
+                        "Projects to restore",
+                        "복원할 프로젝트",
+                    ));
+                    if ui
+                        .add_enabled(
+                            !self.busy && !transfer_path_text(&self.transfer_bundle).is_empty(),
+                            egui::Button::new(tr(
+                                lang,
+                                "读取项目",
+                                "Reload projects",
+                                "프로젝트 목록 불러오기",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.list_bundle_projects();
+                    }
+                    if is_current && !self.transfer_list.is_empty() {
+                        for (value, label) in [
+                            (true, tr(lang, "全选", "Select all", "모두 선택")),
+                            (false, tr(lang, "取消全选", "Clear all", "모두 해제")),
+                        ] {
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new(label))
+                                .clicked()
+                            {
+                                for (_, checked) in &mut self.transfer_list {
+                                    *checked = value;
+                                }
+                            }
+                        }
+                    }
+                });
+                if is_current && !self.transfer_list.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("transfer-restore-projects")
+                        .max_height(225.0)
+                        .show(ui, |ui| {
+                            for (project, checked) in &mut self.transfer_list {
+                                ui.add_enabled(
+                                    !self.busy,
+                                    egui::Checkbox::new(checked, project.name.as_str()),
+                                )
+                                .on_hover_text(project.original.as_str());
+                                ui.label(
+                                    RichText::new(project.original.as_str())
+                                        .small()
+                                        .color(MUTED),
+                                );
+                                if *checked {
+                                    selected.insert(project.name.clone());
+                                }
+                            }
+                        });
+                    ui.label(format!(
+                        "{} / {} {}",
+                        selected.len(),
+                        self.transfer_list.len(),
+                        tr(lang, "已选择", "selected", "개 선택"),
+                    ));
+                }
                 folder_row(
                     ui,
                     lang,
@@ -1433,7 +1556,12 @@ impl MigrationApp {
                     folder_row(
                         ui,
                         lang,
-                        tr(lang, "本机 Codex", "Local Codex folder", "맥의 Codex 폴더"),
+                        tr(
+                            lang,
+                            "本机 Codex",
+                            "Local Codex folder",
+                            "이 컴퓨터의 Codex 폴더",
+                        ),
                         &mut self.target_folder,
                         tr(lang, "选择", "Browse", "찾아보기"),
                     );
@@ -1448,7 +1576,8 @@ impl MigrationApp {
                     ui,
                     tr(lang, "恢复项目", "Restore projects", "프로젝트 복원"),
                     !self.busy
-                        && !transfer_path_text(&self.transfer_bundle).is_empty()
+                        && is_current
+                        && !selected.is_empty()
                         && !transfer_path_text(&self.transfer_parent).is_empty(),
                 )
                 .clicked()
@@ -1458,11 +1587,12 @@ impl MigrationApp {
                     let home = optional_path(transfer_path_text(&self.target_folder));
                     let import = self.transfer_sessions;
                     self.start_task(move |sender| {
-                        let result = codex_migrate::portable::restore(
+                        let result = codex_migrate::portable::restore_selected(
                             &bundle,
                             &parent,
                             home.as_deref(),
                             import,
+                            Some(&selected),
                         )
                         .map_err(display_error);
                         let _ = sender.send(TaskEvent::Complete(Box::new(

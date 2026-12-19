@@ -110,7 +110,7 @@ pub(crate) fn transfer_inventory(home: &Path) -> Result<(Vec<TransferRollout>, V
     Ok((rollouts, omissions))
 }
 
-fn read_transfer_cwd(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_transfer_cwd(path: &Path) -> Result<Option<String>> {
     // Session metadata is normally the first line; bound I/O for old or damaged files.
     let mut reader = BufReader::new(fs::File::open(path)?.take(4 * 1024 * 1024));
     let mut line = Vec::new();

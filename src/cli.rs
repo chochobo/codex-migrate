@@ -19,6 +19,7 @@ enum Commands {
     Export(ExportArgs),
     Pack(PackArgs),
     Restore(RestoreArgs),
+    ListProjects(ListProjectsArgs),
     Scan(ScanArgs),
     Import(ImportArgs),
     Rebind(RebindArgs),
@@ -50,6 +51,11 @@ struct PackArgs {
 }
 
 #[derive(Debug, Args)]
+struct ListProjectsArgs {
+    bundle: PathBuf,
+}
+
+#[derive(Debug, Args)]
 struct RestoreArgs {
     bundle: PathBuf,
     #[arg(long)]
@@ -58,6 +64,8 @@ struct RestoreArgs {
     codex_home: Option<PathBuf>,
     #[arg(long)]
     files_only: bool,
+    #[arg(long = "project", value_name = "NAME")]
+    projects: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -133,12 +141,18 @@ pub fn run(cli: Cli) -> Result<()> {
             let info = crate::portable::export(&args.source, &args.projects, &args.output_parent)?;
             println!("{}", serde_json::to_string_pretty(&info)?);
         }
+        Commands::ListProjects(args) => {
+            let projects = crate::portable::list_projects(&args.bundle)?;
+            println!("{}", serde_json::to_string_pretty(&projects)?);
+        }
         Commands::Restore(args) => {
-            let info = crate::portable::restore(
+            let selected: BTreeSet<_> = args.projects.into_iter().collect();
+            let info = crate::portable::restore_selected(
                 &args.bundle,
                 &args.output_parent,
                 args.codex_home.as_deref(),
                 !args.files_only,
+                (!selected.is_empty()).then_some(&selected),
             )?;
             println!("{}", serde_json::to_string_pretty(&info)?);
             if let Some(error) = info.session_error {

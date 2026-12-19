@@ -20,18 +20,18 @@ struct Entry {
     executable: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Project {
-    original: String,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BundleProject {
+    pub original: String,
     #[serde(default)]
     alternate_original: Option<String>,
-    name: String,
+    pub name: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
-    projects: Vec<Project>,
+    projects: Vec<BundleProject>,
     entries: Vec<Entry>,
     omissions: Vec<String>,
     session_count: usize,
@@ -508,7 +508,7 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
     };
     let mut packed_paths = BTreeSet::new();
     for (folder, original, name, alternate) in &roots {
-        manifest.projects.push(Project {
+        manifest.projects.push(BundleProject {
             name: name.clone(),
             original: original.clone(),
             alternate_original: alternate.clone(),
@@ -606,16 +606,8 @@ pub fn export(codex: &Path, folders: &[PathBuf], parent: &Path) -> Result<Bundle
     Ok(info)
 }
 
-pub fn restore(
-    bundle: &Path,
-    parent: &Path,
-    codex: Option<&Path>,
-    import_sessions: bool,
-) -> Result<RestoreInfo> {
-    let bundle = bundle.canonicalize()?;
-    let parent = prospective_dir(parent)?;
-    ensure!(!parent.starts_with(&bundle), "Restore outside the bundle");
-    let raw = no_links(&bundle, &checked_path(MANIFEST)?)?;
+fn read_manifest(bundle: &Path) -> Result<Manifest> {
+    let raw = no_links(bundle, &checked_path(MANIFEST)?)?;
     let meta = fs::symlink_metadata(&raw)?;
     ensure!(meta.is_file(), "Missing bundle manifest");
     let manifest: Manifest = serde_json::from_reader(File::open(raw)?)?;
@@ -636,6 +628,73 @@ pub fn restore(
             "Duplicate project name"
         );
     }
+    Ok(manifest)
+}
+
+pub fn list_projects(bundle: &Path) -> Result<Vec<BundleProject>> {
+    Ok(read_manifest(&bundle.canonicalize()?)?.projects)
+}
+
+pub fn restore(
+    bundle: &Path,
+    parent: &Path,
+    codex: Option<&Path>,
+    import_sessions: bool,
+) -> Result<RestoreInfo> {
+    restore_selected(bundle, parent, codex, import_sessions, None)
+}
+
+/// An explicit empty selection is an error, not a request to restore all.
+pub fn restore_selected(
+    bundle: &Path,
+    parent: &Path,
+    codex: Option<&Path>,
+    import_sessions: bool,
+    selected: Option<&BTreeSet<String>>,
+) -> Result<RestoreInfo> {
+    let bundle = bundle.canonicalize()?;
+    let parent = prospective_dir(parent)?;
+    ensure!(!parent.starts_with(&bundle), "Restore outside the bundle");
+    let manifest = read_manifest(&bundle)?;
+    let projects: BTreeMap<_, _> = manifest
+        .projects
+        .iter()
+        .map(|project| (project.name.as_str(), project))
+        .collect();
+    if let Some(names) = selected {
+        ensure!(!names.is_empty(), "Select at least one project to restore");
+        for name in names {
+            ensure!(
+                projects.contains_key(name.as_str()),
+                "Unknown project in bundle: {name}"
+            );
+        }
+    }
+    let includes = |name: &str| selected.is_none_or(|names| names.contains(name));
+    let partial = selected.is_some_and(|names| names.len() < projects.len());
+    let mut restored = Manifest {
+        version: manifest.version,
+        projects: manifest
+            .projects
+            .iter()
+            .filter(|p| includes(&p.name))
+            .cloned()
+            .collect(),
+        entries: vec![],
+        omissions: manifest
+            .omissions
+            .iter()
+            .filter(|item| {
+                !partial
+                    || item
+                        .strip_prefix("Projects/")
+                        .and_then(|rest| rest.split('/').next())
+                        .is_some_and(&includes)
+            })
+            .cloned()
+            .collect(),
+        session_count: 0,
+    };
     fs::create_dir_all(&parent)
         .with_context(|| format!("Create destination {}", parent.display()))?;
     let parent = parent.canonicalize()?;
@@ -644,8 +703,8 @@ pub fn restore(
         .prefix("Codex-Restored-")
         .tempdir_in(parent)?;
     let mut paths = BTreeSet::new();
-    let mut count = 0;
-    for entry in &manifest.entries {
+    let mut encountered_sessions = 0;
+    for entry in manifest.entries {
         let rel = checked_path(&entry.relative)?;
         ensure!(
             paths.insert(entry.relative.to_lowercase()),
@@ -654,16 +713,46 @@ pub fn restore(
         );
         let components = entry.relative.split('/').collect::<Vec<_>>();
         match components.as_slice() {
-            ["Projects", name, ..]
-                if projects
-                    .get(&name.to_lowercase())
-                    .is_some_and(|p| p.name == *name) => {}
+            ["Projects", name, ..] if projects.contains_key(*name) => {
+                if !includes(name) {
+                    continue;
+                }
+            }
             ["Sessions", "sessions" | "archived_sessions", tail @ ..]
                 if !tail.is_empty()
                     && entry.sha256.is_some()
                     && rel.extension().is_some_and(|ext| ext == "jsonl") =>
             {
-                count += 1;
+                encountered_sessions += 1;
+                if partial {
+                    let source = no_links(&bundle, &rel)?;
+                    ensure!(source.is_file(), "Missing session file: {}", entry.relative);
+                    let cwd = scanner::read_transfer_cwd(&source)?
+                        .map(|p| path_mapper::normalize(&p))
+                        .filter(|p| !p.is_empty());
+                    let owners: Vec<_> = manifest
+                        .projects
+                        .iter()
+                        .filter(|p| {
+                            cwd.as_ref().is_some_and(|cwd| {
+                                project_path_key(cwd, &p.original)
+                                    || p.alternate_original
+                                        .as_ref()
+                                        .is_some_and(|alias| project_path_key(cwd, alias))
+                            })
+                        })
+                        .collect();
+                    match owners.as_slice() {
+                        [p] if !includes(&p.name) => continue,
+                        [_] => {}
+                        _ => {
+                            // Never copy a session whose project cannot be proved.
+                            restored.omissions.push(entry.relative);
+                            continue;
+                        }
+                    }
+                }
+                restored.session_count += 1;
             }
             _ => bail!("Unexpected bundle entry: {}", entry.relative),
         }
@@ -680,13 +769,14 @@ pub fn restore(
             ensure!(source.is_dir(), "Missing directory: {}", entry.relative);
             fs::create_dir_all(&target)?;
         }
+        restored.entries.push(entry);
     }
     ensure!(
-        count == manifest.session_count,
+        encountered_sessions == manifest.session_count,
         "Incorrect number of original session files"
     );
     let mut options = ImportOptions::default();
-    for project in &manifest.projects {
+    for project in &restored.projects {
         let folder = stage.path().join("Projects").join(&project.name);
         ensure!(
             folder.is_dir(),
@@ -708,9 +798,9 @@ pub fn restore(
             );
         }
     }
-    make_file(&stage.path().join(MANIFEST))?.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+    make_file(&stage.path().join(MANIFEST))?.write_all(&serde_json::to_vec_pretty(&restored)?)?;
     let root = publish(stage);
-    let (session_import, session_error) = if import_sessions && count > 0 {
+    let (session_import, session_error) = if import_sessions && restored.session_count > 0 {
         match operations::import_portable_sessions(&root.join("Sessions"), codex, &options) {
             Ok(summary) => (Some(summary), None),
             Err(error) => (None, Some(format!("{error:#}"))),
@@ -721,9 +811,9 @@ pub fn restore(
     Ok(RestoreInfo {
         folders: BundleInfo {
             folder: root,
-            projects: manifest.projects.len(),
-            sessions: manifest.session_count,
-            omitted: manifest.omissions.len(),
+            projects: restored.projects.len(),
+            sessions: restored.session_count,
+            omitted: restored.omissions.len(),
         },
         session_import,
         session_error,
